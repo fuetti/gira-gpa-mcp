@@ -13,10 +13,14 @@ import os
 import sys
 import threading
 import zipfile
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, ".")
-from gira_logic import upload  # noqa: E402
+from gira_logic import config, upload  # noqa: E402
+
+config.CONFIG_FILE = Path("no-such-config")  # never use a real login or fingerprint in tests
+os.environ.pop("X1_CERT_SHA256", None)
 
 P = "11111111-0000-4000-8000-000000000001"   # project
 PP = "11111111-0000-4000-8000-000000000002"  # project part
@@ -152,6 +156,34 @@ def main():
     check(plan.method == "POST" and plan.url.endswith("/service/configuration/operations/import")
           and "appDataReset" not in plan.url and plan.headers["Authorization"] == "Basic <redacted>",
           "dry-run request description (no appDataReset, credential redacted)")
+
+    # a node bound to another data point must get that data point, not the object of the old graph
+    dp2 = DP[:-1] + "7"
+    folder = f"projects/${P}/projectparts/${PP}/devices/${DEV}/subdevices/${SUB}/channels/${CH}/knxdatapoints"
+    arc = upload.Archive(base)
+    arc.entries[f"{folder}/${dp2}.xml"] = arc.entries[f"{folder}/${DP}.xml"].replace(DP.encode(), dp2.encode()) \
+        .replace(b"Lamp5Fa", b"Lamp6Fb")
+    for k in list(arc.entries):
+        if k.endswith(N_ACT + ".xml"):
+            arc.entries[k] = arc.entries[k].replace(DP.encode(), dp2.encode())
+    out = upload.Archive(upload.build_upload_plan(arc.to_bytes(), base).payload)
+    graphs = b"".join(v for k, v in out.entries.items() if "/files/" in k)
+    check(b"Lamp6Fb" in graphs, "a changed data point binding reaches the runtime graph")
+
+    bad = upload.Archive(base)
+    for k in list(bad.entries):
+        if k.endswith(N_DELAY + ".xml"):
+            bad.entries[k] = bad.entries[k].replace(b'Value="00:01:00"', b'Value="soon"')
+    try:
+        upload.build_upload_plan(bad.to_bytes(), base)
+        check(False, "unparseable value refused")
+    except upload.UploadError:
+        check(True, "unparseable value refused")
+    try:
+        upload.send_import("https://x1.invalid:4433/x", base, "user", "not-a-real-password", upload.CONFIRM_PHRASE)
+        check(False, "no send without fingerprint")
+    except upload.UploadError:
+        check(True, "no send over https without a certificate fingerprint")
 
     # refusals
     tied = synthetic_export()

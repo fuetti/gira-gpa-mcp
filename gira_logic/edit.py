@@ -9,6 +9,7 @@ library references are exactly what GPA wrote. A node type that the project does
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import uuid
 import zipfile
@@ -16,6 +17,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import values as port_values
 from .project import NS, Project, _CONN_RE, _NODE_RE, _PAGE_RE
 
 ET.register_namespace("conf", NS.strip("{}"))
@@ -57,10 +59,24 @@ def _param(node: ET.Element, side: str, name: str) -> ET.Element | None:
     return next((p for p in _params(node, side) if p.get("Name") == name), None)
 
 
-def _format_value(v) -> str:
-    if isinstance(v, bool):
-        return "TRUE" if v else "FALSE"
-    return str(v)
+# A saved file remembers which state it was edited from (ZIP comment; never part of an upload payload).
+_BASE_MARK = b"gira-mcp-base:"
+
+
+def fingerprint(data: bytes) -> str:
+    """Content hash of a project archive, independent of ZIP metadata."""
+    h = hashlib.sha256()
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for name in sorted(n for n in z.namelist() if not n.endswith("/")):
+            h.update(name.encode("utf-8") + b"\0" + hashlib.sha256(z.read(name)).digest())
+    return h.hexdigest()
+
+
+def base_fingerprint(data: bytes) -> str | None:
+    """Fingerprint of the project an edited file started from, None if it does not say."""
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        comment = z.comment
+    return comment[len(_BASE_MARK):].decode("ascii") if comment.startswith(_BASE_MARK) else None
 
 
 class LogicEditor:
@@ -296,9 +312,18 @@ class LogicEditor:
             raise EditError(f"data point '{key}' {'is ambiguous, pass its path: ' + listing if hit else 'not found'}")
         return hit[0].path
 
+    def _enum_words(self, port_type: str) -> set[str]:
+        return {p.value for page in self._prj.pages.values() for n in page.nodes.values() for p in n.inputs
+                if p.port_type == port_type and p.value}
+
     def _set_values(self, el: ET.Element, values: dict) -> None:
         if "InputCount" in values:
-            self._set_input_count(el, int(values["InputCount"]))
+            try:
+                count = int(port_values.normalise("INTEGER", values["InputCount"]))
+            except ValueError as err:
+                raise EditError(f"InputCount: {err}") from None
+            self._set_input_count(el, count)
+            values = {**values, "InputCount": count}
         for name, value in values.items():
             p = _param(el, "Inputs", name)
             if p is None or p.get("Type") == "datapoint":
@@ -308,8 +333,14 @@ class LogicEditor:
                 p.set("IsNull", "TRUE")
                 p.attrib.pop("Value", None)
             else:
+                port_type = p.get("EffectivePortType") or ""
+                known = None if port_type.upper() in port_values.STRUCTURED else self._enum_words(port_type)
+                try:
+                    text = port_values.normalise(port_type, value, known)
+                except ValueError as err:
+                    raise EditError(f"parameter '{name}': {err}") from None
                 p.set("IsNull", "FALSE")
-                p.set("Value", _format_value(value))
+                p.set("Value", text)
 
     def _set_input_count(self, el: ET.Element, count: int) -> None:
         box = el.find(NS + "Inputs")
@@ -581,7 +612,9 @@ class LogicEditor:
     # -------------------------------------------------------------------- write
     def to_bytes(self) -> bytes:
         buf = io.BytesIO()
+        base = base_fingerprint(self.data) or fingerprint(self.data)
         with zipfile.ZipFile(io.BytesIO(self.data)) as src, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
+            dst.comment = _BASE_MARK + base.encode("ascii")
             existing = set(src.namelist())
             for info in src.infolist():
                 if info.filename in self.changes:

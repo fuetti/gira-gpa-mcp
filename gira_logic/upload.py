@@ -40,6 +40,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
+from . import values as port_values
 from .config import export_login, opener
 
 # send_import refuses without exactly this text; x1_upload.py makes the user type it.
@@ -367,6 +368,12 @@ def _node_description(arc: Archive, el: ET.Element, containers: dict, dps: DataP
             config[name] = None
         else:
             v = p.get("Value")
+            port_type = (p.get("EffectivePortType") or "").upper()
+            if v is not None and port_type in port_values.STRUCTURED:
+                try:
+                    port_values.normalise(port_type, v)
+                except ValueError as err:
+                    raise UploadError(f"node {_text(el, 'EntityId')}, parameter {name!r}: {err}") from None
             if p.get("EffectivePortType") in _BOOLEAN_PORT_TYPES and v in ("TRUE", "FALSE"):
                 v = "True" if v == "TRUE" else "False"
             config[name] = v
@@ -619,6 +626,7 @@ class UploadPlan:
     reports: list[RegenerationReport]
     changed_entries: list[str]
     warnings: list[str]
+    outside_logic: list[str] = field(default_factory=list)
     payload: bytes = field(repr=False, default=b"")
 
     def summary(self) -> dict:
@@ -629,6 +637,7 @@ class UploadPlan:
             "logic": [r.__dict__ for r in self.reports],
             "changed_entries": self.changed_entries,
             "warnings": self.warnings,
+            "outside_logic": self.outside_logic,
         }
 
 
@@ -648,8 +657,8 @@ def build_upload_plan(edited_export: bytes, original_export: bytes, host: str = 
     if arc.project != base.project:
         raise UploadError("edited archive belongs to a different project than the original export")
     dps = DataPointResolver()
+    # Only from the untouched export: in the edited one a node may already point to another data point than its graph.
     dps.learn_from(base)
-    dps.learn_from(arc)
     reports = regenerate(arc, dps)
     payload = arc.to_bytes()
     changed = sorted(n for n in set(base.entries) | set(arc.entries) if base.entries.get(n) != arc.entries.get(n))
@@ -671,7 +680,8 @@ def build_upload_plan(edited_export: bytes, original_export: bytes, host: str = 
                         "(parked pages) or properties the device does not use (names, positions)")
     return UploadPlan("POST", import_url(host), {"Authorization": "Basic <redacted>",
                                                  "Content-Type": "application/octet-stream"},
-                      len(payload), hashlib.sha256(payload).hexdigest(), reports, changed, warnings, payload)
+                      len(payload), hashlib.sha256(payload).hexdigest(), reports, changed, warnings, outside,
+                      payload)
 
 
 def send_import(url: str, payload: bytes, user: str, password: str, confirmation: str) -> tuple[int, str]:
@@ -687,12 +697,12 @@ def send_import(url: str, payload: bytes, user: str, password: str, confirmation
     if not zipfile.is_zipfile(io.BytesIO(payload)):
         raise UploadError("payload is not a ZIP archive")
 
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args, **kwargs):
-            return None
-
-    host = urllib.parse.urlsplit(url).hostname
-    send_opener = opener(export_login(host)[3], NoRedirect())
+    parts = urllib.parse.urlsplit(url)
+    pin = export_login(parts.hostname)[3]
+    if parts.scheme == "https" and not pin:
+        raise UploadError("no certificate fingerprint for this host (cert_sha256 / X1_CERT_SHA256); "
+                          "run 'python x1_logic.py --setup'")
+    send_opener = opener(pin)
     token = base64.b64encode(f"{user}:{password}".encode("ascii")).decode()
     request = urllib.request.Request(url, data=payload, method="POST", headers={
         "Authorization": "Basic " + token, "Content-Type": "application/octet-stream"})

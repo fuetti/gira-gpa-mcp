@@ -1,14 +1,18 @@
 """Run the whole x1_upload flow against a local mock X1 on 127.0.0.1. Usage: python test_x1_upload.py <export.zip>"""
 import base64
+import io
 import sys
 import tempfile
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import zipfile
 from pathlib import Path
 
 import x1_upload
-from gira_logic import upload
+from gira_logic import config, upload
+
+config.CONFIG_FILE = Path("no-such-config")  # never use a real login or fingerprint in tests
 
 export = Path(sys.argv[1]).read_bytes()
 state = {"project": export, "posts": [], "status": 200}
@@ -78,6 +82,47 @@ with tempfile.TemporaryDirectory() as tmp:
         state["status"], n = status, len(state["posts"])
         go.n += 1
         check(go(good) == 1 and len(state["posts"]) == n + 1, f"HTTP {status}: reported as failure, sent once only")
+
+    # state checks: the edited file must start from what the device runs now
+    from gira_logic.edit import EditError, LogicEditor
+    state["status"] = 200
+    state["project"] = export
+    editor = LogicEditor(export)
+    editor.apply([{"op": "create_page", "name": "Mock test page"}])
+    edited = Path(tmp, "edited.zip")
+    edited.write_bytes(editor.to_bytes())
+
+    def attempt(answers, args, expected, sent, text):
+        n = len(state["posts"])
+        go.n += 1
+        check(go(answers, args) == expected and len(state["posts"]) == n + sent, text)
+
+    attempt(good, [str(edited)], 0, 1, "file edited from the current state is sent")
+    check(b"gira-mcp-base" not in state["posts"][-1][3], "the state marker is not part of the upload")
+    other = LogicEditor(export)
+    other.apply([{"op": "create_page", "name": "Changed elsewhere"}])
+    state["project"] = upload.build_upload_plan(other.to_bytes(), export).payload
+    attempt(good, [str(edited)], 1, 0, "outdated file is refused")
+    attempt(["nein"] + good, [str(edited), "--force"], 1, 0, "--force still needs its own confirmation")
+    attempt([x1_upload.OVERRIDE] + good, [str(edited), "--force"], 0, 1, "--force with confirmation sends")
+    state["project"] = export
+    old, new = upload.Archive(export).project.split("$")[1], "99999999-0000-4000-8000-000000000000"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(export)) as a, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as b:
+        for name in a.namelist():
+            b.writestr(name.replace(old, new), a.read(name))
+    foreign = Path(tmp, "foreign.zip")
+    foreign.write_bytes(buf.getvalue())
+    attempt(good, ["--restore", str(foreign)], 1, 0, "backup of another project is refused")
+
+    delay = next((p, n) for p in LogicEditor(export).project().pages.values() for n in p.nodes.values()
+                 if n.type.endswith(".Delay"))
+    try:
+        LogicEditor(export).apply([{"op": "set_node", "page": delay[0].id, "node": delay[1].id,
+                                    "values": {"Delay": "soon"}}])
+        check(False, "editor refuses a bad value")
+    except EditError:
+        check(True, "editor refuses a bad value")
 
 srv.shutdown()
 print("ALL PASS" if ok else "FAILED")

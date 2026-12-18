@@ -4,10 +4,14 @@
     python x1_upload.py edited.zip      upload an edited export (must be based on the current X1 project)
     python x1_upload.py --restore backup.zip   send a saved backup back to the X1
 
+The upload is refused if the file was not edited from what the X1 runs now, changes more than logic, or belongs to
+another project. --force overrides that after one more typed confirmation.
+
 Before anything is sent the current project is downloaded and saved as a backup. Connection data comes from the
 environment or ~/.gira-x1.conf; what is missing is asked for (the password is not shown).
 """
 import getpass
+import http.client
 import io
 import ipaddress
 import sys
@@ -19,9 +23,11 @@ from pathlib import Path
 
 from gira_logic import upload, x1
 from gira_logic.config import export_login
+from gira_logic.edit import base_fingerprint, fingerprint
 
 BACKUP_DIR = Path(__file__).resolve().parent.parent / "backups"  # outside the public repository
 ACKNOWLEDGE = "GPA-PROJEKT IST AKTUELL"
+OVERRIDE = "TROTZDEM"
 
 
 def differences(a: bytes, b: bytes) -> list[str]:
@@ -38,6 +44,8 @@ def overview(names: list[str]) -> str:
 
 def run(args, ask=input, fetch=x1.fetch_export, send=upload.send_import, host=None, user=None, password=None,
         backup_dir=BACKUP_DIR, wait=30, attempts=20) -> int:
+    force = "--force" in args
+    args = [a for a in args if a != "--force"]
     restore = bool(args) and args[0] == "--restore"
     if restore:
         args = args[1:]
@@ -55,9 +63,12 @@ def run(args, ask=input, fetch=x1.fetch_export, send=upload.send_import, host=No
     print(f"   gespeichert: {backup} ({len(current) / 1e6:.1f} MB)")
 
     print("2) Prüfung und Vorbereitung (es wird noch nichts gesendet) ...")
+    problems = []
     if restore:
         payload, url = source, upload.import_url(host)
         upload.self_check(payload)
+        if upload.Archive(payload).project != upload.Archive(current).project:
+            problems.append("Die Sicherung gehört zu einem anderen Projekt als dem auf dem X1.")
     elif source is None:
         upload.self_check(current)
         payload, url = current, upload.import_url(host)  # exactly what the device just delivered
@@ -66,9 +77,25 @@ def run(args, ask=input, fetch=x1.fetch_export, send=upload.send_import, host=No
         payload, url = plan.payload, plan.url
         for warning in plan.warnings:
             print("   WARNUNG:", warning)
+        base = base_fingerprint(source)
+        if base is None:
+            problems.append("Die Datei sagt nicht, von welchem Stand sie ausgeht (nicht mit save_project erzeugt).")
+        elif base != fingerprint(current):
+            problems.append("Die Datei wurde nicht vom aktuellen Stand des X1 aus bearbeitet. Neuere Änderungen "
+                            "gingen verloren. Neu laden (load_project x1) und erneut bearbeiten.")
+        if plan.outside_logic:
+            problems.append(f"{len(plan.outside_logic)} Einträge außerhalb der Logik würden mit hochgeladen.")
     changed = differences(current, payload)
     print(f"   Unterschiede zum Gerätestand: {len(changed)} Einträge ({overview(changed)})")
     print(f"   Anfrage: POST {url}  ({len(payload) / 1e6:.1f} MB)")
+    for problem in problems:
+        print("   PROBLEM:", problem)
+    if problems and not force:
+        print("Abgebrochen, nichts gesendet.")
+        return 1
+    if problems and ask(f'Tippe "{OVERRIDE}", um die Probleme oben zu übergehen: ').strip() != OVERRIDE:
+        print("Abgebrochen, nichts gesendet.")
+        return 1
 
     print(f"""
 ACHTUNG: Ungetestet. Wie der X1 einen Import verarbeitet, ist unbekannt. Im Fehlerfall können Logik, Alarm- oder
@@ -86,7 +113,7 @@ AKTUELLEN Projekt. Hast du das nicht, können Änderungen am X1 unwiederbringlic
     print("3) Sende ...")
     try:
         status, text = send(url, payload, user, password, confirmation)
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         print(f"   Verbindungsfehler: {e}\n   Zustand des X1 UNBEKANNT. Nicht wiederholen, erst Gerät und GPA prüfen.")
         return 1
     print(f"   HTTP {status}" + (f": {text[:1000]}" if text.strip() else ""))
@@ -118,14 +145,23 @@ def main() -> int:
         return 2
     host, user, password, _ = export_login()
     host = host or input("IP des X1: ").strip()
-    if not ipaddress.ip_address(host).is_private:
+    try:
+        private = ipaddress.ip_address(host).is_private
+    except ValueError:
+        private = False
+    if not private:
         print("Nur private IP-Adressen (Heimnetz).")
+        return 2
+    if not export_login(host)[3]:
+        print("Kein Zertifikats-Fingerabdruck hinterlegt, es wird nichts gesendet. "
+              "Erst 'python x1_logic.py --setup' ausführen.")
         return 2
     user = user or input("X1-Benutzer: ").strip()
     password = password or getpass.getpass("X1-Passwort: ")
     try:
         return run(sys.argv[1:], host=host, user=user, password=password)
-    except (upload.UploadError, NotImplementedError, RuntimeError, OSError) as e:
+    except (NotImplementedError, RuntimeError, OSError, ValueError, zipfile.BadZipFile,
+            http.client.HTTPException) as e:
         print(f"Abbruch: {type(e).__name__}: {e}")
         return 1
 

@@ -76,10 +76,17 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(self._connection, req, context=self._ctx)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the login to another address."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def opener(pin: str | None, *handlers) -> urllib.request.OpenerDirector:
     """URL opener for the X1: self-signed certificate, pinned if known, never through a proxy."""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE  # the X1 certificate is self-signed; trust comes from the pin
     https = _PinnedHTTPSHandler(pin, ctx) if pin else urllib.request.HTTPSHandler(context=ctx)
-    return urllib.request.build_opener(https, urllib.request.ProxyHandler({}), *handlers)
+    return urllib.request.build_opener(https, urllib.request.ProxyHandler({}), _NoRedirect(), *handlers)

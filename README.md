@@ -69,7 +69,7 @@ Test: `python test_edit.py <project.gpa>`.
 ### End-to-end with a KNX bus MCP
 
 The join key is the 3-level group address `main/middle/sub`. Typical flow: the bus tool reports a telegram or
-state on `7/5/0`; `trace_group_address` shows which logic pages it triggers and on which group addresses the
+state on `1/2/3`; `trace_group_address` shows which logic pages it triggers and on which group addresses the
 logic answers; the bus tool then verifies those telegrams. Direction semantics are inferred from the GPA field
 names (Action sends on the *write* GA; Event listens on *read*/*listener* GAs) and should be confirmed with live
 traffic. **Traces are structural**: they follow every wire and do not evaluate conditions, thresholds, delays or
@@ -141,6 +141,16 @@ Tests (local mocks, synthetic data): `test_live.py`, `test_livepage.py`.
 builds the runtime files the logic engine reads, after checking that it can reproduce those of the unchanged project
 byte for byte, and saves a backup of the current project next to the repository folder (`../backups`).
 
+It refuses to send
+
+* without the pinned certificate (`cert_sha256` in `~/.gira-x1.conf` or `X1_CERT_SHA256`),
+* an edited file that did not start from what the X1 runs right now (`save_project` records that state in the file),
+* a file that changes anything besides logic, or a backup of another project,
+* fixed parameter values the port type cannot take.
+
+`--force` overrides the second and third point after one more typed confirmation. These checks are covered by tests
+against a local mock only, not yet on a real device.
+
 Tested on one X1 (firmware 2.8.874.0), twice:
 
 1. the unchanged project: accepted (HTTP 200), export afterwards identical;
@@ -172,13 +182,13 @@ Claude Desktop (`claude_desktop_config.json`):
     "gira-logic": {
       "command": "python",
       "args": ["C:\\path\\to\\gira-gpa-mcp\\run_server.py"],
-      "env": { "X1_HOST": "<x1-ip>", "X1_USER": "...", "X1_PASS": "..." }
+      "env": { "X1_HOST": "<x1-ip>", "X1_USER": "...", "X1_PASS": "...", "X1_CERT_SHA256": "..." }
     }
   }
 }
 ```
 
-The X1 variables are only needed for access to the X1; for files they can be omitted. Instead of variables you can
+The X1 variables are only needed for access to the X1; for files they can be omitted. **Without a certificate fingerprint (`X1_CERT_SHA256` or `cert_sha256`) the device is not authenticated** and the login could go to whoever answers at that address. Instead of variables you can
 put the login into `~/.gira-x1.conf` (plain text, one `key=value` per line: `host`, `user`, `password`, `cert_sha256`,
 optionally `export_user` / `export_password`). With `cert_sha256` set, only that certificate is accepted.
 `python x1_logic.py --setup` creates the file; `python x1_logic.py` prints the logic page.

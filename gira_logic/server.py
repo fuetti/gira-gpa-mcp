@@ -273,6 +273,8 @@ def t_load_project(a: dict) -> str:
     if src.strip().lower() == "x1":
         data = x1.fetch_export()
         label = f"X1 {export_login()[0]}"
+        if not export_login()[3]:
+            label += " (WARNING: no certificate fingerprint configured, the device was not authenticated)"
         cache = os.environ.get("GIRA_CACHE_DIR")
         if cache:
             Path(cache).mkdir(parents=True, exist_ok=True)

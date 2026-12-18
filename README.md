@@ -1,10 +1,13 @@
 ﻿# gira-gpa-mcp — read-only logic analysis for Gira X1 / GPA projects
 
+> **Inoffizielles Projekt, Nutzung auf eigenes Risiko.** Dieses Projekt steht in keiner Verbindung zu Gira und wird von Gira weder unterstützt noch geprüft. "Gira", "Gira X1" und "Gira Project Assistant" sind Marken ihrer Inhaber. Dateiformat und Schnittstellen wurden durch Analyse ermittelt, sind nicht offiziell dokumentiert und können sich mit jedem Update ändern. Die Prüfergebnisse können falsch oder unvollständig sein und ersetzen keine Prüfung durch eine Elektrofachkraft. Die Live-Funktionen melden sich an deiner Anlage an und sind bisher nicht an einem echten Gerät getestet. Sicherheitsrelevante Funktionen (Alarm, Wasser, Heizung) solltest du immer selbst prüfen. Es wird keine Gewähr übernommen.
+
 MCP server (Python 3.10+, **no third-party dependencies**) that lets an AI assistant read, understand and check
 the logic pages of a Gira Project Assistant project or of the project running on a Gira X1.
 
-**Strictly read-only.** Nothing is written to a project file and nothing is ever sent to the X1 except one
-`HTTP GET` of the export endpoint. Users, passwords and access rights in the project are not parsed.
+**Read-only by design.** Nothing is written to a project file. Towards the X1 the server only sends the `HTTP GET`
+of the export endpoint and, for the live tools, the web-UI login plus allow-listed read commands (see below).
+Users, passwords and access rights in the project are not parsed.
 
 ## Tools
 
@@ -116,3 +119,7 @@ Test without a client: `python smoke_test.py <export.zip>`.
 * Data point bindings are node parameters `Type="datapoint" EntityId="/projectparts/…/knxdatapoints/$<id>"`.
 * X1 export: `GET https://<ip>:4433/service/configuration/operations/export` with HTTP Basic auth
   (service URL announced via SSDP as `CONFIGURATIONSERVICEURI`).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

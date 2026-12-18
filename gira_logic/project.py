@@ -1,4 +1,4 @@
-"""Read-only model of a Gira Project Assistant project (.gpa / X1 export ZIP).
+"""Model of a Gira Project Assistant project (.gpa / X1 export ZIP).
 
 Only logic-related data and the data points the logic refers to are parsed.
 Users, passwords and rights are never read.
@@ -134,10 +134,12 @@ class DataPoint:
 
 
 class Project:
-    def __init__(self, data: bytes, source: str = ""):
+    def __init__(self, data: bytes, source: str = "", overlay: dict[str, bytes | None] | None = None):
         self.source = source
         self._zip = zipfile.ZipFile(io.BytesIO(data))
-        self._names = set(self._zip.namelist())
+        self._overlay = dict(overlay or {})  # unsaved edits: name -> content, None = deleted
+        self._names = set(self._zip.namelist()) | {n for n, c in self._overlay.items() if c is not None}
+        self._names -= {n for n, c in self._overlay.items() if c is None}
         self.project_id = ""
         self.project_name = ""
         self.pages: dict[str, Page] = {}
@@ -147,7 +149,8 @@ class Project:
 
     # ------------------------------------------------------------------ parsing
     def _xml(self, name: str) -> ET.Element:
-        return ET.fromstring(self._zip.read(name))
+        data = self._overlay.get(name)
+        return ET.fromstring(data if data is not None else self._zip.read(name))
 
     def _parse(self) -> None:
         root = next((n for n in self._names if re.fullmatch(r"projects/\$[^/]+\.xml", n)), None)

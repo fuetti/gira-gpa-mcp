@@ -1,12 +1,13 @@
-﻿# gira-gpa-mcp — read-only logic analysis for Gira X1 / GPA projects
+﻿# gira-gpa-mcp — logic analysis and offline editing for Gira X1 / GPA projects
 
 > **Inoffizielles Projekt, Nutzung auf eigenes Risiko.** Dieses Projekt steht in keiner Verbindung zu Gira und wird von Gira weder unterstützt noch geprüft. "Gira", "Gira X1" und "Gira Project Assistant" sind Marken ihrer Inhaber. Dateiformat und Schnittstellen wurden durch Analyse ermittelt, sind nicht offiziell dokumentiert und können sich mit jedem Update ändern. Die Prüfergebnisse können falsch oder unvollständig sein und ersetzen keine Prüfung durch eine Elektrofachkraft. Die Live-Funktionen melden sich an deiner Anlage an und sind bisher nicht an einem echten Gerät getestet. Sicherheitsrelevante Funktionen (Alarm, Wasser, Heizung) solltest du immer selbst prüfen. Es wird keine Gewähr übernommen.
 
 MCP server (Python 3.10+, **no third-party dependencies**) that lets an AI assistant read, understand and check
 the logic pages of a Gira Project Assistant project or of the project running on a Gira X1.
 
-**Read-only by design.** Nothing is written to a project file. Towards the X1 the server only sends the `HTTP GET`
-of the export endpoint and, for the live tools, the web-UI login plus allow-listed read commands (see below).
+**Nothing is written to the X1, and no existing file is changed.** Editing happens in memory and is saved to a new
+file that you open in GPA. Towards the X1 the server only sends the `HTTP GET` of the export endpoint and, for the
+live tools, the web-UI login plus allow-listed read commands (see below).
 Users, passwords and access rights in the project are not parsed.
 
 ## Tested versions
@@ -40,6 +41,24 @@ no other devices (for example HomeServer or One Server) were tried.
 | `list_group_addresses` | **E2E join table**: every KNX group address the logic touches, who sends on it, what it triggers (`format=json` for machines) |
 | `trace_group_address` | What a telegram on a GA causes (`direction=from`, follows re-triggered pages up to `depth` hops) or what makes the logic send on it (`direction=to`) |
 | `page_graph_mermaid` | Mermaid flowchart of a page |
+| `edit_logic` | Create, copy, change or delete logic pages, nodes and connections (in memory, all-or-nothing) |
+| `save_project` | Write the edited project to a new `.gpa` / `.zip`; never overwrites |
+
+## Editing logic (experimental)
+
+> GPA 6.0.0.9058 opened a saved test file (from a version 5.0.1 project, one small new page with three nodes) and
+> showed the page correctly. Commissioning an edited file, and larger or other kinds of edits, are **not tested**.
+> Check every saved file in GPA before you commission anything, and keep a backup of your project.
+
+Workflow: `load_project` with your **current** `.gpa` (saved from GPA), `edit_logic`, `save_project`, then open the new
+file in GPA, review and commission it there. Commissioning an outdated file replaces newer logic on the X1.
+
+* New and copied pages are **parked** (assigned to no device, so they do not run) until `assign_page`.
+* New nodes are cloned from a node of the same type in the project; types the project does not use yet cannot be
+  added. Cloned parameters keep the template's values unless you set them.
+* The saved file is a full copy of the project, including any passwords stored in it.
+
+Test: `python test_edit.py <project.gpa>`.
 
 ### End-to-end with a KNX bus MCP
 

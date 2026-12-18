@@ -1,0 +1,596 @@
+"""Edit logic pages of a project in memory and write the result to a NEW file.
+
+Only logic pages, nodes and connections are touched; every other archive entry is carried over unchanged.
+Nothing here talks to the X1.
+
+New nodes are cloned from an existing node of the same type in the same project, so port definitions and
+library references are exactly what GPA wrote. A node type that the project does not use yet cannot be added.
+"""
+from __future__ import annotations
+
+import copy
+import io
+import uuid
+import zipfile
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .project import NS, Project, _CONN_RE, _NODE_RE, _PAGE_RE
+
+ET.register_namespace("conf", NS.strip("{}"))
+
+PARKED = "00000000-0000-0000-0000-000000000000"
+_PORT_STEP = 24.0
+
+
+class EditError(ValueError):
+    pass
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f0Z")
+
+
+def _dump(el: ET.Element) -> bytes:
+    return ET.tostring(el, encoding="unicode").replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")
+
+
+def _set(el: ET.Element, tag: str, value: str) -> None:
+    child = el.find(NS + tag)
+    if child is None:
+        child = ET.SubElement(el, NS + tag)
+    child.text = value
+
+
+def _get(el: ET.Element, tag: str) -> str:
+    child = el.find(NS + tag)
+    return (child.text or "").strip() if child is not None else ""
+
+
+def _params(node: ET.Element, side: str) -> list[ET.Element]:
+    box = node.find(NS + side)
+    return [] if box is None else box.findall(NS + "Parameter")
+
+
+def _param(node: ET.Element, side: str, name: str) -> ET.Element | None:
+    return next((p for p in _params(node, side) if p.get("Name") == name), None)
+
+
+def _format_value(v) -> str:
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    return str(v)
+
+
+class LogicEditor:
+    def __init__(self, data: bytes, source: str = ""):
+        self.data = data
+        self.source = source
+        self.changes: dict[str, bytes | None] = {}  # archive name -> new content, None = deleted
+        self.log: list[str] = []
+
+    # ------------------------------------------------------------------ state
+    def project(self) -> Project:
+        return Project(self.data, self.source, self.changes)
+
+    def _xml(self, name: str) -> ET.Element:
+        if name in self.changes:
+            return ET.fromstring(self.changes[name])
+        return ET.fromstring(self._prj._zip.read(name))
+
+    def _put(self, name: str, el: ET.Element) -> None:
+        _set_if_present(el, "LastModified", _now())
+        self.changes[name] = _dump(el)
+        self._names.add(name)
+
+    def _drop(self, name: str) -> None:
+        self.changes[name] = None
+        self._names.discard(name)
+
+    # ------------------------------------------------------------------ lookup
+    def _page_files(self) -> dict[str, str]:
+        return {m.group(4): n for n in self._names if (m := _PAGE_RE.match(n))}
+
+    def _node_files(self, page_id: str | None = None) -> dict[str, str]:
+        return {m.group(2): n for n in self._names
+                if (m := _NODE_RE.search(n)) and page_id in (None, m.group(1))}
+
+    def _conn_files(self, page_id: str) -> list[str]:
+        return sorted(n for n in self._names if (m := _CONN_RE.search(n)) and m.group(1) == page_id)
+
+    def _page(self, key: str) -> str:
+        if not key:
+            raise EditError("'page' is required")
+        if key in self._refs:
+            return self._refs[key]
+        files = self._page_files()
+        if key in files:
+            return key
+        names = {pid: _get(self._xml(n), "LogicPageName") for pid, n in files.items()}
+        k = key.lower()
+        hit = [i for i, n in names.items() if n.lower() == k] or [i for i, n in names.items() if k in n.lower()]
+        if len(hit) != 1:
+            raise EditError(f"Page '{key}' not found or ambiguous: {sorted(names[i] for i in hit)}")
+        return hit[0]
+
+    def _node(self, page_id: str, key: str) -> str:
+        files = self._node_files(page_id)
+        if key in self._refs and self._refs[key] in files:
+            return self._refs[key]
+        if key in files:
+            return key
+        alias = self._aliases.get(page_id, {}).get(key)
+        if alias in files:
+            return alias
+        hit = [i for i in files if len(key) >= 6 and i.startswith(key)]
+        if len(hit) != 1:
+            raise EditError(f"Node '{key}' not found on that page (use alias, ref or node id)")
+        return hit[0]
+
+    # ------------------------------------------------------------------- apply
+    def apply(self, operations: list[dict]) -> list[str]:
+        """Apply all operations or none. Returns one message per operation."""
+        from .describe import aliases
+
+        before = dict(self.changes)
+        self._prj = self.project()
+        self._names = set(self._prj._names)
+        self._aliases = {pid: {a: nid for nid, a in aliases(p).items()} for pid, p in self._prj.pages.items()}
+        self._refs: dict[str, str] = {}
+        self._auto: set[str] = set()  # new nodes without explicit position
+        self._touched: set[str] = set()
+        out: list[str] = []
+        try:
+            for i, op in enumerate(operations, 1):
+                fn = getattr(self, "_op_" + str(op.get("op")), None)
+                if fn is None:
+                    raise EditError(f"unknown op '{op.get('op')}'")
+                try:
+                    out.append(f"{i}. {fn(op)}")
+                except (EditError, KeyError) as e:
+                    raise EditError(f"operation {i} ({op.get('op')}): {e}. Nothing was changed.") from None
+            for pid in self._touched:
+                if pid in self._page_files():
+                    self._finish_page(pid)
+        except Exception:
+            self.changes = before
+            raise
+        self.log.extend(out)
+        return out
+
+    @property
+    def touched_pages(self) -> set[str]:
+        return set(getattr(self, "_touched", set()))
+
+    # -------------------------------------------------------------------- pages
+    def _new_page(self, op: dict, template_id: str) -> tuple[str, str, str]:
+        files = self._page_files()
+        src = files[template_id]
+        name = str(op["name"]).strip()
+        if not name:
+            raise EditError("empty page name")
+        if any(_get(self._xml(n), "LogicPageName").lower() == name.lower() for n in files.values()):
+            raise EditError(f"a page named '{name}' already exists")
+        indices = []
+        for n in files.values():
+            try:
+                indices.append(float(_get(self._xml(n), "SmartIndex")))
+            except ValueError:
+                pass
+        el = self._xml(src)
+        pid = str(uuid.uuid4())
+        for tag, value in (("EntityId", pid), ("EntityName", name), ("LogicPageName", name), ("Created", _now()),
+                           ("SmartIndex", str(int(max(indices, default=0)) + 1)), ("DeviceId", PARKED),
+                           ("IsActive", "True"), ("Author", ""), ("Tags", "")):
+            _set(el, tag, value)
+        path = src.rsplit("/", 1)[0] + f"/${pid}.xml"
+        self._put(path, el)
+        if op.get("ref"):
+            self._refs[op["ref"]] = pid
+        self._touched.add(pid)
+        return pid, path, name
+
+    def _op_create_page(self, op: dict) -> str:
+        files = self._page_files()
+        if not files:
+            raise EditError("the project has no logic page to use as a template")
+        pid, _, name = self._new_page(op, sorted(files)[0])
+        return f"created page '{name}' id={pid} (parked: not assigned to a device)"
+
+    def _op_copy_page(self, op: dict) -> str:
+        source = self._page(op.get("page", ""))
+        nodes, conns = self._node_files(source), self._conn_files(source)
+        pid, path, name = self._new_page(op, source)
+        ids = {old: str(uuid.uuid4()) for old in nodes}
+        base = path[:-4]
+
+        def remap(raw: str) -> str:
+            for old, new in ids.items():
+                raw = raw.replace(old, new)
+            return raw
+
+        for old, n in nodes.items():
+            el = ET.fromstring(remap(_dump(self._xml(n)).decode("utf-8")))
+            self._put(f"{base}/logicnodes/${ids[old]}.xml", el)
+        for n in conns:
+            el = ET.fromstring(remap(_dump(self._xml(n)).decode("utf-8")))
+            cid = str(uuid.uuid4())
+            _set(el, "EntityId", cid)
+            self._put(f"{base}/logicconnections/${cid}.xml", el)
+        return f"copied to page '{name}' id={pid} ({len(nodes)} nodes, {len(conns)} connections, parked)"
+
+    def _op_rename_page(self, op: dict) -> str:
+        pid = self._page(op.get("page", ""))
+        path = self._page_files()[pid]
+        el = self._xml(path)
+        _set(el, "EntityName", op["name"])
+        _set(el, "LogicPageName", op["name"])
+        self._put(path, el)
+        return f"renamed page to '{op['name']}'"
+
+    def _op_delete_page(self, op: dict) -> str:
+        pid = self._page(op.get("page", ""))
+        path = self._page_files()[pid]
+        name = _get(self._xml(path), "LogicPageName")
+        for n in [path, *self._node_files(pid).values(), *self._conn_files(pid)]:
+            self._drop(n)
+        return f"deleted page '{name}'"
+
+    def _op_assign_page(self, op: dict) -> str:
+        """assigned=true: run on the project's device; false: park."""
+        pid = self._page(op.get("page", ""))
+        files = self._page_files()
+        path = files[pid]
+        el = self._xml(path)
+        if op.get("assigned", True):
+            devices = {_get(self._xml(n), "DeviceId") for n in files.values()} - {PARKED, ""}
+            if len(devices) != 1:
+                raise EditError(f"cannot pick a device, found {len(devices)}; assign the page in GPA")
+            _set(el, "DeviceId", devices.pop())
+        else:
+            _set(el, "DeviceId", PARKED)
+        self._put(path, el)
+        return f"page {'assigned to the device' if op.get('assigned', True) else 'parked'}"
+
+    # -------------------------------------------------------------------- nodes
+    def _template(self, node_type: str, datapoint: str | None) -> tuple[ET.Element, str]:
+        candidates = []
+        for page in self._prj.pages.values():
+            for n in page.nodes.values():
+                if n.type == node_type or n.type.rsplit(".", 1)[-1] == node_type:
+                    candidates.append(n)
+        types = {n.type for n in candidates}
+        if not candidates:
+            known = sorted({n.type.rsplit(".", 1)[-1] for p in self._prj.pages.values() for n in p.nodes.values()})
+            raise EditError(f"node type '{node_type}' is not used anywhere in this project. Available: {known}")
+        if len(types) > 1:
+            raise EditError(f"node type '{node_type}' is ambiguous, use the full name: {sorted(types)}")
+        note = ""
+        dp = self._prj.datapoint(datapoint) if datapoint else None
+        if dp is not None:
+            def same_type(n) -> bool:
+                other = self._prj.datapoint(n.datapoint.datapoint_path) if n.datapoint else None
+                return other is not None and other.value_type == dp.value_type
+
+            matching = [n for n in candidates if same_type(n)]
+            if matching:
+                candidates = matching
+            else:
+                note = f" WARNING: no existing node of this type uses a {dp.value_type} data point, check the port type"
+        # prefer plain nodes (no auto-inserted converter), then stable order
+        chosen = sorted(candidates, key=lambda n: (n.id not in self._node_files(), n.id))[0]
+        return self._xml(self._node_files()[chosen.id]), note
+
+    def _datapoint_path(self, key: str) -> str:
+        if key.startswith("/"):
+            if self._prj.datapoint(key) is None:
+                raise EditError(f"data point path does not exist: {key}")
+            return key
+        found = self._prj.search_datapoints(key, limit=50)
+        exact = [d for d in found if d.name.lower() == key.lower()]
+        hit = exact or found
+        if len(hit) != 1:
+            listing = "; ".join(f"{d.name} [{d.write_ga or d.read_ga or '-'}] {d.path}" for d in hit[:8])
+            raise EditError(f"data point '{key}' {'is ambiguous, pass its path: ' + listing if hit else 'not found'}")
+        return hit[0].path
+
+    def _set_values(self, el: ET.Element, values: dict) -> None:
+        if "InputCount" in values:
+            self._set_input_count(el, int(values["InputCount"]))
+        for name, value in values.items():
+            p = _param(el, "Inputs", name)
+            if p is None or p.get("Type") == "datapoint":
+                valid = [q.get("Name") for q in _params(el, "Inputs") if q.get("Type") != "datapoint"]
+                raise EditError(f"no parameter '{name}', available: {valid}")
+            if value is None:
+                p.set("IsNull", "TRUE")
+                p.attrib.pop("Value", None)
+            else:
+                p.set("IsNull", "FALSE")
+                p.set("Value", _format_value(value))
+
+    def _set_input_count(self, el: ET.Element, count: int) -> None:
+        box = el.find(NS + "Inputs")
+        numbered = [p for p in _params(el, "Inputs")
+                    if p.get("Name", "").startswith("Input") and p.get("Name")[5:].isdigit()]
+        if _param(el, "Inputs", "InputCount") is None or not numbered:
+            raise EditError("this node has no variable input count")
+        if not 1 <= count <= 64:
+            raise EditError("InputCount must be between 1 and 64")
+        numbered.sort(key=lambda p: int(p.get("Name")[5:]))
+        for p in numbered[count:]:
+            box.remove(p)
+        last = numbered[min(count, len(numbered)) - 1]
+        position = list(box).index(last)
+        for k in range(len(numbered) + 1, count + 1):
+            new = copy.deepcopy(numbered[-1])
+            new.set("Name", f"Input{k}")
+            new.set("IsConnected", "False")
+            position += 1
+            box.insert(position, new)
+
+    def _op_add_node(self, op: dict) -> str:
+        pid = self._page(op.get("page", ""))
+        dp_path = self._datapoint_path(op["datapoint"]) if op.get("datapoint") else None
+        el, note = self._template(str(op["type"]), dp_path)
+        dp_param = next((p for p in _params(el, "Inputs") if p.get("Type") == "datapoint"), None)
+        if dp_param is not None:
+            if dp_path is None:
+                raise EditError("this node type needs 'datapoint'")
+            dp_param.set("EntityId", dp_path)
+        elif dp_path is not None:
+            raise EditError("this node type takes no data point")
+        nid = str(uuid.uuid4())
+        for tag, value in (("EntityId", nid), ("NodeName", str(op.get("name", ""))), ("Created", _now()),
+                           ("Author", ""), ("IsConverter", "False"), ("PortName", ""), ("PreviousNode", ""),
+                           ("NextNode", ""), ("ParentNode", "")):
+            _set(el, tag, value)
+        for side in ("Inputs", "Outputs"):
+            for p in _params(el, side):
+                if "IsConnected" in p.attrib:
+                    p.set("IsConnected", "False")
+        self._set_values(el, op.get("values") or {})
+        loc = el.find(NS + "Location")
+        if "x" in op and "y" in op:
+            _set(loc, "X", f"{float(op['x']):g}")
+            _set(loc, "Y", f"{float(op['y']):g}")
+        else:
+            self._auto.add(nid)
+        page_path = self._page_files()[pid]
+        self._put(page_path[:-4] + f"/logicnodes/${nid}.xml", el)
+        if op.get("ref"):
+            self._refs[op["ref"]] = nid
+        self._touched.add(pid)
+        fixed = ", ".join(f"{p.get('Name')}={p.get('Value')}" for p in _params(el, "Inputs")
+                          if p.get("Type") != "datapoint" and p.get("Value") is not None
+                          and p.get("IsInput") != "True")
+        return (f"added {_get(el, 'Type').rsplit('.', 1)[-1]} '{op.get('name', '')}' id={nid[:8]}"
+                + (f" parameters: {fixed}" if fixed else "") + note)
+
+    def _op_set_node(self, op: dict) -> str:
+        pid = self._page(op.get("page", ""))
+        nid = self._node(pid, op["node"])
+        path = self._node_files(pid)[nid]
+        el = self._xml(path)
+        if "name" in op:
+            _set(el, "NodeName", str(op["name"]))
+        if op.get("datapoint"):
+            dp_param = next((p for p in _params(el, "Inputs") if p.get("Type") == "datapoint"), None)
+            if dp_param is None:
+                raise EditError("this node type takes no data point")
+            dp_param.set("EntityId", self._datapoint_path(op["datapoint"]))
+        if op.get("values"):
+            removed = {p.get("Name") for p in _params(el, "Inputs")}
+            self._set_values(el, op["values"])
+            removed -= {p.get("Name") for p in _params(el, "Inputs")}
+            for c in self._conn_files(pid):
+                conn = self._xml(c)
+                if _get(conn, "To") == nid and _get(conn, "ToName") in removed:
+                    self._drop(c)
+        if "x" in op or "y" in op:
+            loc = el.find(NS + "Location")
+            for axis in ("x", "y"):
+                if axis in op:
+                    _set(loc, axis.upper(), f"{float(op[axis]):g}")
+        self._put(path, el)
+        self._touched.add(pid)
+        return f"changed node {op['node']}"
+
+    def _op_delete_node(self, op: dict) -> str:
+        pid = self._page(op.get("page", ""))
+        nid = self._node(pid, op["node"])
+        self._drop(self._node_files(pid)[nid])
+        removed = 0
+        for c in self._conn_files(pid):
+            conn = self._xml(c)
+            if nid in (_get(conn, "From"), _get(conn, "To")):
+                self._drop(c)
+                removed += 1
+        self._touched.add(pid)
+        return f"deleted node {op['node']} and {removed} connections"
+
+    # -------------------------------------------------------------- connections
+    def _endpoints(self, op: dict) -> tuple[str, str, str, str, str]:
+        pid = self._page(op.get("page", ""))
+        src, dst = self._node(pid, op["from"]), self._node(pid, op["to"])
+        files = self._node_files(pid)
+        src_el, dst_el = self._xml(files[src]), self._xml(files[dst])
+        outputs = [p.get("Name") for p in _params(src_el, "Outputs")]
+        inputs = [p.get("Name") for p in _params(dst_el, "Inputs") if p.get("IsInput") == "True"]
+        src_port = op.get("from_port") or (outputs[0] if len(outputs) == 1 else None)
+        dst_port = op.get("to_port") or (inputs[0] if len(inputs) == 1 else None)
+        if src_port not in outputs:
+            raise EditError(f"'from_port' must be one of {outputs}")
+        if dst_port not in inputs:
+            raise EditError(f"'to_port' must be one of {inputs}")
+        return pid, src, dst, src_port, dst_port
+
+    def _find_connection(self, pid: str, src: str, dst: str, src_port: str, dst_port: str) -> str | None:
+        for c in self._conn_files(pid):
+            e = self._xml(c)
+            if (_get(e, "From"), _get(e, "To"), _get(e, "FromName"), _get(e, "ToName")) == (src, dst, src_port, dst_port):
+                return c
+        return None
+
+    def _op_connect(self, op: dict) -> str:
+        pid, src, dst, src_port, dst_port = self._endpoints(op)
+        if src == dst:
+            raise EditError("a node cannot be connected to itself")
+        if self._find_connection(pid, src, dst, src_port, dst_port):
+            raise EditError("this connection already exists")
+        cid = str(uuid.uuid4())
+        el = ET.Element(NS + "LogicConnection")
+        for tag, value in (("EntityId", cid), ("EntityName", "My connection"), ("Created", _now()),
+                           ("LastModified", _now()), ("Author", ""), ("LineType", "ElbowArrow"), ("From", src),
+                           ("To", dst), ("FromName", src_port), ("ToName", dst_port), ("IsUserModified", "False"),
+                           ("ZOrder", "1"), ("IsVirtual", "False")):
+            _set(el, tag, value)
+        ET.SubElement(el, NS + "Segments")
+        ET.indent(el, space="  ")
+        page_path = self._page_files()[pid]
+        self._put(page_path[:-4] + f"/logicconnections/${cid}.xml", el)
+        self._touched.add(pid)
+        return f"connected {op['from']}.{src_port} -> {op['to']}.{dst_port}"
+
+    def _op_disconnect(self, op: dict) -> str:
+        pid, src, dst, src_port, dst_port = self._endpoints(op)
+        path = self._find_connection(pid, src, dst, src_port, dst_port)
+        if not path:
+            raise EditError("there is no such connection")
+        self._drop(path)
+        self._touched.add(pid)
+        return f"disconnected {op['from']}.{src_port} -> {op['to']}.{dst_port}"
+
+    # ----------------------------------------------------- layout, flags, lines
+    def _finish_page(self, pid: str) -> None:
+        nodes = {nid: (path, self._xml(path)) for nid, path in self._node_files(pid).items()}
+        conns = {path: self._xml(path) for path in self._conn_files(pid)}
+        edges = [(_get(c, "From"), _get(c, "To")) for c in conns.values()]
+        self._layout(nodes, edges)
+
+        used_out = {(_get(c, "From"), _get(c, "FromName")) for c in conns.values()}
+        used_in = {(_get(c, "To"), _get(c, "ToName")) for c in conns.values()}
+        for nid, (path, el) in nodes.items():
+            changed = nid in self._auto
+            for side, used in (("Inputs", used_in), ("Outputs", used_out)):
+                for p in _params(el, side):
+                    if side == "Inputs" and p.get("IsInput") != "True":
+                        continue
+                    wired = (nid, p.get("Name")) in used
+                    if wired and p.get("IsVisible") != "True":
+                        p.set("IsVisible", "True")
+                        changed = True
+                    if wired or "IsConnected" in p.attrib:
+                        value = "True" if wired else "False"
+                        if p.get("IsConnected") != value:
+                            p.set("IsConnected", value)
+                            changed = True
+            if changed:
+                self._put(path, el)
+
+        def anchor(nid: str, port: str, side: str) -> tuple[float, float]:
+            el = nodes[nid][1]
+            visible = [p.get("Name") for p in _params(el, side)
+                       if p.get("IsVisible") == "True" and (side == "Outputs" or p.get("IsInput") == "True")]
+            loc = el.find(NS + "Location")
+            x, y = float(_get(loc, "X") or 0), float(_get(loc, "Y") or 0)
+            row = visible.index(port) if port in visible else 0
+            return x + (310 if side == "Outputs" else 13), y + 47 + _PORT_STEP * row
+
+        for path, c in conns.items():
+            src, dst = _get(c, "From"), _get(c, "To")
+            if src not in nodes or dst not in nodes:
+                continue
+            sx, sy = anchor(src, _get(c, "FromName"), "Outputs")
+            ex, ey = anchor(dst, _get(c, "ToName"), "Inputs")
+            box = c.find(NS + "Segments")
+            old = [s.get("EndPoint") for s in box] if box is not None else []
+            ends = old and (old[0], old[-1]) == (f"{sx:g},{sy:g}", f"{ex:g},{ey:g}")
+            if ends:
+                continue  # route is still valid, keep what GPA drew
+            if box is None:
+                box = ET.SubElement(c, NS + "Segments")
+            for s in list(box):
+                box.remove(s)
+            mx = max(sx + 22, (sx + ex) / 2)
+            for i, (px, py) in enumerate(((sx, sy), (mx, sy), (mx, ey), (ex, ey))):
+                seg = ET.SubElement(box, NS + "Segment", {"EndPoint": f"{px:g},{py:g}"})
+                if i == 2:
+                    seg.set("Movable", "true")
+            ET.indent(c, space="  ")
+            self._put(path, c)
+
+    def _layout(self, nodes: dict, edges: list[tuple[str, str]]) -> None:
+        """Place new nodes that have no position: columns follow the signal flow, below existing nodes."""
+        auto = [n for n in nodes if n in self._auto]
+        if not auto:
+            return
+        depth = {n: 0 for n in nodes}
+        for _ in range(len(nodes)):
+            changed = False
+            for s, d in edges:
+                if s in depth and d in depth and depth[d] < depth[s] + 1 <= len(nodes):
+                    depth[d] = depth[s] + 1
+                    changed = True
+            if not changed:
+                break
+
+        def xy(n: str) -> tuple[float, float]:
+            loc = nodes[n][1].find(NS + "Location")
+            return float(_get(loc, "X") or 0), float(_get(loc, "Y") or 0)
+
+        fixed = [n for n in nodes if n not in self._auto]
+        top = max((xy(n)[1] + self._height(nodes[n][1]) for n in fixed), default=0) + 36 if fixed else 48
+        next_y: dict[int, float] = {}
+        for n in sorted(auto, key=lambda n: (depth[n], list(self._refs.values()).index(n)
+                                             if n in self._refs.values() else 0)):
+            col = depth[n]
+            y = next_y.get(col, top)
+            loc = nodes[n][1].find(NS + "Location")
+            _set(loc, "X", f"{12 + 420 * col:g}")
+            _set(loc, "Y", f"{y:g}")
+            next_y[col] = y + self._height(nodes[n][1]) + 36
+
+    @staticmethod
+    def _height(el: ET.Element) -> float:
+        rows = max(sum(p.get("IsVisible") == "True" for p in _params(el, s)) for s in ("Inputs", "Outputs"))
+        return 60 + _PORT_STEP * max(rows, 1)
+
+    # -------------------------------------------------------------------- write
+    def to_bytes(self) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(self.data)) as src, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
+            existing = set(src.namelist())
+            for info in src.infolist():
+                if info.filename in self.changes:
+                    new = self.changes[info.filename]
+                    if new is not None:
+                        dst.writestr(info, new)
+                else:
+                    dst.writestr(info, src.read(info))
+            for name, new in self.changes.items():
+                if new is not None and name not in existing:
+                    info = zipfile.ZipInfo(name, datetime.now().timetuple()[:6])
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    dst.writestr(info, new)
+        return buf.getvalue()
+
+    def save(self, path: str) -> Path:
+        """Write a new archive. Never overwrites an existing file, so the source stays untouched."""
+        target = Path(path).expanduser().resolve()
+        if target.suffix.lower() not in (".gpa", ".zip"):
+            raise EditError("target must end in .gpa or .zip")
+        if target.exists():
+            raise EditError(f"{target} already exists; choose a new file name")
+        data = self.to_bytes()
+        Project(data, str(target))  # must still parse
+        with open(target, "xb") as f:
+            f.write(data)
+        return target
+
+
+def _set_if_present(el: ET.Element, tag: str, value: str) -> None:
+    child = el.find(NS + tag)
+    if child is not None:
+        child.text = value

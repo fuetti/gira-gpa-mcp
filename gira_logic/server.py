@@ -1,6 +1,7 @@
-"""Minimal MCP server (JSON-RPC 2.0 over stdio, newline-delimited) for read-only Gira logic analysis.
+"""Minimal MCP server (JSON-RPC 2.0 over stdio, newline-delimited) for Gira logic analysis and offline editing.
 
-No third-party dependencies. Every tool is read-only: nothing is written to the project or to the X1.
+No third-party dependencies. Nothing is ever written to the X1 and no existing file is changed: edits are kept
+in memory and save_project writes them to a new file.
 """
 from __future__ import annotations
 
@@ -12,14 +13,15 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from . import knx, live, x1
+from .edit import LogicEditor
 from .describe import describe_page, mermaid, short_type
 from .project import Project
 from .validate import summarize, validate_page, validate_project
 
-SERVER_INFO = {"name": "gira-gpa-logic", "version": "0.2.0"}
+SERVER_INFO = {"name": "gira-gpa-logic", "version": "0.3.0"}
 MAX_CHARS = 40000
 
-_state: dict[str, Project | None] = {"prj": None}
+_state: dict = {"prj": None, "editor": None}
 
 TOOLS = [
     {
@@ -31,7 +33,8 @@ TOOLS = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"source": {"type": "string", "description": "'x1' or a file path"}},
+            "properties": {"source": {"type": "string", "description": "'x1' or a file path"},
+                           "discard_changes": {"type": "boolean"}},
             "required": ["source"],
         },
     },
@@ -170,6 +173,33 @@ TOOLS = [
         },
     },
     {
+        "name": "edit_logic",
+        "description": (
+            "Create or change logic pages IN MEMORY (nothing is written until save_project; the X1 is never touched). "
+            "All operations apply or none. Ops: create_page{name,ref} | copy_page{page,name,ref} | rename_page{page,name} "
+            "| delete_page{page} | assign_page{page,assigned} | add_node{page,type,name,ref,datapoint,values,x,y} | "
+            "set_node{page,node,name,datapoint,values,x,y} | delete_node{page,node} | "
+            "connect{page,from,from_port,to,to_port} | disconnect{same}. 'page' is a name, id or ref; 'node'/'from'/'to' "
+            "an alias from describe_logic_page (valid at the start of the call), a ref or a node id. New pages are "
+            "parked (not running) until assigned. 'type' must already occur in the project (see list_node_types); "
+            "new nodes are cloned from such a node, so set every parameter you care about in 'values' "
+            "(e.g. InputCount on gates). 'datapoint' is a unique name or a path from find_datapoints."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"operations": {"type": "array", "items": {"type": "object"}}},
+            "required": ["operations"],
+        },
+    },
+    {
+        "name": "save_project",
+        "description": (
+            "Write the edited project to a NEW .gpa/.zip file (never overwrites). The user then opens it in GPA, "
+            "reviews it and commissions it there."
+        ),
+        "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+    },
+    {
         "name": "page_graph_mermaid",
         "description": "Mermaid flowchart of a logic page for visualisation.",
         "inputSchema": {
@@ -216,14 +246,50 @@ def t_load_project(a: dict) -> str:
     else:
         data = Path(src).expanduser().read_bytes()
         label = src
+    editor = _state["editor"]
+    if editor is not None and editor.changes and not a.get("discard_changes"):
+        raise RuntimeError("There are unsaved edits. Call save_project first, or pass discard_changes=true.")
     prj = Project(data, label)
     _state["prj"] = prj
+    _state["editor"] = LogicEditor(data, label)
     nodes = sum(len(p.nodes) for p in prj.pages.values())
     conns = sum(len(p.connections) for p in prj.pages.values())
     return (
         f"Loaded {label}: project {prj.project_id}, {len(prj.pages)} logic pages, {nodes} nodes, "
-        f"{conns} connections, {len(prj.file_containers)} node libraries. Read-only."
+        f"{conns} connections, {len(prj.file_containers)} node libraries."
     )
+
+
+def t_edit_logic(a: dict) -> str:
+    _prj()
+    editor = _state["editor"]
+    messages = editor.apply(a["operations"])
+    prj = _state["prj"] = editor.project()
+    report = list(messages)
+    for pid in sorted(editor.touched_pages):
+        page = prj.pages.get(pid)
+        if page is None:
+            continue
+        report.append("")
+        report.append(describe_page(prj, page))
+        issues = validate_page(prj, page)
+        report.append(f"Checks: {summarize(issues)}")
+        report.extend(f"[{i.severity[0].upper()}:{i.code}] {i.node} | {i.message}" for i in issues)
+    report.append("Unsaved: call save_project to write a new file.")
+    return _cap("\n".join(report))
+
+
+def t_save_project(a: dict) -> str:
+    _prj()
+    editor = _state["editor"]
+    if not editor.changes:
+        return "Nothing to save: no edits."
+    target = editor.save(a["path"])
+    done = len(editor.log)
+    editor.data, editor.changes, editor.log = target.read_bytes(), {}, []
+    return (f"Saved {done} edit(s) to {target}. The source was not changed. The file contains the whole project "
+            "including anything secret stored in it. Open it in GPA and review it before commissioning; whether GPA "
+            "accepts edited files has to be confirmed by you.")
 
 
 def t_list_logic_pages(a: dict) -> str:
@@ -385,6 +451,8 @@ def t_x1_read(a: dict) -> str:
 
 HANDLERS = {
     "load_project": t_load_project,
+    "edit_logic": t_edit_logic,
+    "save_project": t_save_project,
     "list_logic_pages": t_list_logic_pages,
     "describe_logic_page": t_describe_logic_page,
     "validate_logic": t_validate_logic,

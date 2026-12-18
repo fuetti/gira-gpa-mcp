@@ -9,6 +9,22 @@ the logic pages of a Gira Project Assistant project or of the project running on
 of the export endpoint and, for the live tools, the web-UI login plus allow-listed read commands (see below).
 Users, passwords and access rights in the project are not parsed.
 
+## Tested versions
+
+These are the versions the project was actually run against. Other versions may work but are untested.
+
+| Component | Version | What was tested |
+|---|---|---|
+| Gira X1 firmware | 2.8.874.0 | project export via `HTTP GET` |
+| Gira Project Assistant | 6.0.0.9058 | format and node semantics analysed; X1 export (project version 6.0.0, data model 51.0) loads and validates |
+| Older project file | version 5.0.1, data model 38.0 | a `.gpa` file loads and validates |
+| Node library `LogicModule.Nodes` | 1.2.107 | basis of the behaviour assumed by rules such as `W017` |
+| Python | 3.10 (Windows 11) | server and tests |
+
+**Not tested on a real device:** the live tools (`x1_logic_page`, `x1_logic_watch`, `x1_read`). Their protocol was read
+from the X1 web UI (app version 1.0.0-build.1532) and checked against a local mock only. GPA 5.2 was not analysed, and
+no other devices (for example HomeServer or One Server) were tried.
+
 ## Tools
 
 | Tool | Purpose |

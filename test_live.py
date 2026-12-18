@@ -38,6 +38,8 @@ class H(BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         cmd, data = req["command"], req.get("data")
         received.append(cmd)
+        if "data" in req and data is None:  # the real X1 answers this to "data": null
+            return self._reply({"error": "ERR_COMMUNICATION", "id": "234"})
         c = SimpleCookie(self.headers.get("Cookie", ""))
         authed = "sid" in c and c["sid"].value in state["sessions"]
         if cmd == "getPasswordSalt":
@@ -85,8 +87,9 @@ def main():
     txt = live.flatten_page(w.logic_page())
     check("login + logic page", "Zisterne Fuellstand" in txt and "Ventil" in txt)
 
-    snaps = w.watch_logic_page(seconds=7, interval=2)
-    check("watch reports changes only", 1 <= len(snaps) <= 4 and len({t for _, t in snaps}) == len(snaps))
+    live.MIN_POLL_SECONDS = 0.2  # the real minimum is 5 s
+    snaps = list(w.watch_logic_page(seconds=0.5, interval=0.2))
+    check("watch polls repeatedly", 2 <= len(snaps) <= 4 and "Ventil" in live.flatten_page(snaps[-1][1]))
 
     for cmd in ("restartLogicEngine", "DiagnosticSetValue", "factoryReset", "setAppValue", "somethingUnknown"):
         n_before = len(received)

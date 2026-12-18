@@ -12,13 +12,14 @@ import traceback
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import knx, live, x1
+from . import knx, live, livepage, x1
 from .edit import LogicEditor
+from .config import export_login
 from .describe import describe_page, mermaid, short_type
 from .project import Project
 from .validate import summarize, validate_page, validate_project
 
-SERVER_INFO = {"name": "gira-gpa-logic", "version": "0.3.0"}
+SERVER_INFO = {"name": "gira-gpa-logic", "version": "0.4.0"}
 MAX_CHARS = 40000
 
 _state: dict = {"prj": None, "editor": None}
@@ -28,7 +29,7 @@ TOOLS = [
         "name": "load_project",
         "description": (
             "Load a Gira project for analysis (read-only). source='x1' downloads the active project from the "
-            "Gira X1 configured via env X1_HOST/X1_USER/X1_PASS (HTTP GET only). Otherwise source is the path of a "
+            "Gira X1 configured in ~/.gira-x1.conf or env X1_HOST/X1_USER/X1_PASS (HTTP GET only). Otherwise source is the path of a "
             ".gpa file or an X1 export ZIP. Must be called before the other tools."
         ),
         "inputSchema": {
@@ -133,25 +134,58 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "x1_logic_status",
+        "description": (
+            "LIVE, read-only: what the logic engine of the X1 reports, structured. Without page/node: one line per "
+            "logic page (nodes, never executed, last execution). With page and/or node: per node the last execution "
+            "time (UTC), current input/output values and connections. 'since' (ISO time, e.g. 2026-01-31T12:00:00Z; "
+            "without zone = local time) marks which nodes ran since then. 'Ran' means the node was processed by the "
+            "engine, not that an output changed or a telegram reached the KNX bus; only the latest execution and "
+            "current values are visible, no history."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page": {"type": "string", "description": "page name or unique substring"},
+                "node": {"type": "string", "description": "node name or substring; 'name #2' for duplicates"},
+                "since": {"type": "string"},
+                "format": {"type": "string", "enum": ["text", "json"], "default": "text"},
+            },
+        },
+    },
+    {
+        "name": "x1_logic_verify",
+        "description": (
+            "LIVE, read-only: compare what the X1 engine has loaded with the loaded project (load_project first; "
+            "source='x1' for the X1's own export, or a .gpa file to check a commissioning): pages, nodes, types, "
+            "versions, connections and fixed values of unwired inputs. Also shows when the configuration was loaded."
+        ),
+        "inputSchema": {"type": "object", "properties": {"page": {"type": "string"}}},
+    },
+    {
         "name": "x1_logic_page",
         "description": (
-            "LIVE, read-only: fetch the logic engine page of the Gira X1 web UI (the page behind /logic, command "
-            "getLogicEnginePage) and return it as readable text. Needs env X1_HOST and X1_PASS (and X1_USER if user "
-            "management is on; default user 'device'). Set raw=true for the unprocessed JSON content tree."
+            "LIVE, read-only: the logic engine page of the Gira X1 web UI (the page behind /logic, command "
+            "getLogicEnginePage) as plain text. The whole page is several hundred KB and gets truncated: give 'page' "
+            "or better use x1_logic_status. Keys/tokens are masked. Needs ~/.gira-x1.conf or env X1_HOST and X1_PASS "
+            "(and X1_USER if user management is on; default user 'device'). raw=true returns the JSON content tree."
         ),
-        "inputSchema": {"type": "object", "properties": {"raw": {"type": "boolean"}}},
+        "inputSchema": {"type": "object", "properties": {"raw": {"type": "boolean"}, "page": {"type": "string"}}},
     },
     {
         "name": "x1_logic_watch",
         "description": (
-            "LIVE, read-only: poll the X1 logic page every few seconds (like the web UI) for up to 300 s and report "
-            "only when the content changed, with seconds since start. Use it to see what the logic does after a trigger."
+            "LIVE, read-only: poll the X1 logic page (at most every 5 s) for up to 300 s and report only which nodes "
+            "ran and which values changed, optionally limited to one page or node. Start it, then trigger. Changes "
+            "that come and go between two polls (pulses) are not seen."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "seconds": {"type": "number", "description": "total watch time, default 30, max 300"},
-                "interval": {"type": "number", "description": "poll interval in seconds, default 5, min 2"},
+                "interval": {"type": "number", "description": "poll interval in seconds, default and minimum 5"},
+                "page": {"type": "string"},
+                "node": {"type": "string"},
             },
         },
     },
@@ -238,7 +272,7 @@ def t_load_project(a: dict) -> str:
     src = a["source"]
     if src.strip().lower() == "x1":
         data = x1.fetch_export()
-        label = f"X1 {os.environ.get('X1_HOST')}"
+        label = f"X1 {export_login()[0]}"
         cache = os.environ.get("GIRA_CACHE_DIR")
         if cache:
             Path(cache).mkdir(parents=True, exist_ok=True)
@@ -416,27 +450,72 @@ def _x1web() -> "live.X1Web":
     return live.X1Web()
 
 
-def t_x1_logic_page(a: dict) -> str:
+def _x1_content():
     w = _x1web()
     try:
-        content = w.logic_page()
+        return w.logic_page()
     finally:
         w.logout()
+
+
+def t_x1_logic_status(a: dict) -> str:
+    since = None
+    if a.get("since"):
+        since = livepage.parse_time(a["since"])
+        if since is None:
+            raise ValueError("'since' must be an ISO time like 2026-01-31T12:00:00Z")
+    parsed = livepage.parse(_x1_content())
+    args = (parsed, a.get("page"), a.get("node"), since)
+    if a.get("format") == "json":
+        return _cap(json.dumps(livepage.status_data(*args), ensure_ascii=False))
+    return _cap(livepage.status_text(*args))
+
+
+def t_x1_logic_verify(a: dict) -> str:
+    prj = _prj()
+    return _cap(livepage.compare(livepage.parse(_x1_content()), prj, a.get("page")))
+
+
+def t_x1_logic_page(a: dict) -> str:
+    content = livepage.mask_tree(_x1_content())
+    if a.get("page"):
+        name = livepage.one_page(livepage.parse(content), a["page"])["name"]
+        content = [c for c in content if c.get("type") == "panel" and str(c.get("title", "")).strip() == name]
     if a.get("raw"):
         return _cap(json.dumps(content, ensure_ascii=False, indent=1))
     return _cap(live.flatten_page(content) or "(logic page is empty)")
 
 
 def t_x1_logic_watch(a: dict) -> str:
+    page, node = a.get("page"), a.get("node")
     w = _x1web()
+    lines: list[str] = []
+    polls, last = 0, None
     try:
-        snaps = w.watch_logic_page(a.get("seconds", 30), a.get("interval", 5))
+        for t, content in w.watch_logic_page(a.get("seconds", 30), a.get("interval", 5)):
+            cur = livepage.parse(content)
+            polls += 1
+            if last is None:
+                watched = sum(len(ns) for _, ns in livepage.select(cur, page, node))
+                lines.append(livepage.general_text(cur))
+                lines.append(f"watching {watched} node(s)")
+                if node:
+                    lines.append(livepage.status_text(cur, page, node))
+            else:
+                changes = livepage.diff(last, cur, page, node)
+                if changes:
+                    lines.append(f"--- t={t}s ---")
+                    lines.extend(changes)
+            last = cur
+            if sum(map(len, lines)) > MAX_CHARS:
+                lines.append("(stopped early: too much output; give page or node)")
+                break
     finally:
         w.logout()
-    if not snaps:
-        return "(no content)"
-    parts = [f"--- t={t}s ---\n{txt}" for t, txt in snaps]
-    return _cap(f"{len(snaps)} distinct state(s)\n" + "\n".join(parts))
+    if not any(x.startswith("--- t=") for x in lines):
+        lines.append("no change seen")
+    lines.append(f"{polls} poll(s)")
+    return _cap("\n".join(lines))
 
 
 def t_x1_read(a: dict) -> str:
@@ -446,7 +525,7 @@ def t_x1_read(a: dict) -> str:
         r = w.call(cmd, a.get("data"))
     finally:
         w.logout()
-    return _cap(json.dumps(r, ensure_ascii=False, indent=1))
+    return _cap(json.dumps(livepage.mask_tree(r), ensure_ascii=False, indent=1))
 
 
 HANDLERS = {
@@ -463,6 +542,8 @@ HANDLERS = {
     "list_group_addresses": t_list_group_addresses,
     "trace_group_address": t_trace_group_address,
     "list_node_libraries": t_list_node_libraries,
+    "x1_logic_status": t_x1_logic_status,
+    "x1_logic_verify": t_x1_logic_verify,
     "x1_logic_page": t_x1_logic_page,
     "x1_logic_watch": t_x1_logic_watch,
     "x1_read": t_x1_read,

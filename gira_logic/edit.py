@@ -139,6 +139,7 @@ class LogicEditor:
         self._aliases = {pid: {a: nid for nid, a in aliases(p).items()} for pid, p in self._prj.pages.items()}
         self._refs: dict[str, str] = {}
         self._auto: set[str] = set()  # new nodes without explicit position
+        self._moved: set[str] = set()  # nodes whose lines have to be routed again
         self._touched: set[str] = set()
         out: list[str] = []
         try:
@@ -383,12 +384,15 @@ class LogicEditor:
         if op.get("values"):
             removed = {p.get("Name") for p in _params(el, "Inputs")}
             self._set_values(el, op["values"])
+            if "InputCount" in op["values"]:
+                self._moved.add(nid)
             removed -= {p.get("Name") for p in _params(el, "Inputs")}
             for c in self._conn_files(pid):
                 conn = self._xml(c)
                 if _get(conn, "To") == nid and _get(conn, "ToName") in removed:
                     self._drop(c)
         if "x" in op or "y" in op:
+            self._moved.add(nid)
             loc = el.find(NS + "Location")
             for axis in ("x", "y"):
                 if axis in op:
@@ -400,7 +404,14 @@ class LogicEditor:
     def _op_delete_node(self, op: dict) -> str:
         pid = self._page(op.get("page", ""))
         nid = self._node(pid, op["node"])
-        self._drop(self._node_files(pid)[nid])
+        files = self._node_files(pid)
+        if _get(self._xml(files[nid]), "IsConverter").lower() == "true":
+            raise EditError("converter blocks on an output (inverter, send-by-change, type converter) can only be "
+                            "removed in GPA")
+        for other, path in files.items():
+            if other != nid and _get(self._xml(path), "ParentNode") == nid:
+                self._drop(path)  # converters belong to their parent node
+        self._drop(files[nid])
         removed = 0
         for c in self._conn_files(pid):
             conn = self._xml(c)
@@ -415,6 +426,12 @@ class LogicEditor:
         pid = self._page(op.get("page", ""))
         src, dst = self._node(pid, op["from"]), self._node(pid, op["to"])
         files = self._node_files(pid)
+        if _get(self._xml(files[src]), "IsConverter").lower() == "true":
+            # lines drawn from a converter are stored as lines from its parent output
+            converter = self._xml(files[src])
+            src, op = _get(converter, "ParentNode"), {**op, "from_port": _get(converter, "PortName")}
+        if _get(self._xml(files[dst]), "IsConverter").lower() == "true":
+            raise EditError("a converter block takes its input from its parent; connect or disconnect in GPA")
         src_el, dst_el = self._xml(files[src]), self._xml(files[dst])
         outputs = [p.get("Name") for p in _params(src_el, "Outputs")]
         inputs = [p.get("Name") for p in _params(dst_el, "Inputs") if p.get("IsInput") == "True"]
@@ -451,7 +468,10 @@ class LogicEditor:
         page_path = self._page_files()[pid]
         self._put(page_path[:-4] + f"/logicconnections/${cid}.xml", el)
         self._touched.add(pid)
-        return f"connected {op['from']}.{src_port} -> {op['to']}.{dst_port}"
+        behind = any(_get(x, "ParentNode") == src and _get(x, "PortName") == src_port
+                     for x in map(self._xml, self._node_files(pid).values()))
+        return (f"connected {op['from']}.{src_port} -> {op['to']}.{dst_port}"
+                + (" (NOTE: this output has a converter block, the new line gets the converted value)" if behind else ""))
 
     def _op_disconnect(self, op: dict) -> str:
         pid, src, dst, src_port, dst_port = self._endpoints(op)
@@ -469,23 +489,26 @@ class LogicEditor:
         edges = [(_get(c, "From"), _get(c, "To")) for c in conns.values()]
         self._layout(nodes, edges)
 
-        used_out = {(_get(c, "From"), _get(c, "FromName")) for c in conns.values()}
-        used_in = {(_get(c, "To"), _get(c, "ToName")) for c in conns.values()}
+        def ports(pairs):
+            return ({(f, fp) for f, fp, _, _ in pairs}, {(t, tp) for _, _, t, tp in pairs})
+
+        old = self._prj.pages.get(pid)
+        old_out, old_in = ports([(c.src, c.src_port, c.dst, c.dst_port) for c in old.stored_connections] if old else [])
+        new_out, new_in = ports([tuple(_get(c, t) for t in ("From", "FromName", "To", "ToName")) for c in conns.values()])
         for nid, (path, el) in nodes.items():
             changed = nid in self._auto
-            for side, used in (("Inputs", used_in), ("Outputs", used_out)):
+            for side, used, before in (("Inputs", new_in, old_in), ("Outputs", new_out, old_out)):
                 for p in _params(el, side):
                     if side == "Inputs" and p.get("IsInput") != "True":
                         continue
-                    wired = (nid, p.get("Name")) in used
+                    key = (nid, p.get("Name"))
+                    if (key in used) == (key in before):
+                        continue  # wiring unchanged: leave GPA's flags alone
+                    wired = key in used
                     if wired and p.get("IsVisible") != "True":
                         p.set("IsVisible", "True")
-                        changed = True
-                    if wired or "IsConnected" in p.attrib:
-                        value = "True" if wired else "False"
-                        if p.get("IsConnected") != value:
-                            p.set("IsConnected", value)
-                            changed = True
+                    p.set("IsConnected", "True" if wired else "False")
+                    changed = True
             if changed:
                 self._put(path, el)
 
@@ -502,13 +525,11 @@ class LogicEditor:
             src, dst = _get(c, "From"), _get(c, "To")
             if src not in nodes or dst not in nodes:
                 continue
+            if path in self._prj._names and not {src, dst} & (self._moved | self._auto):
+                continue  # existing line between unmoved nodes: keep what GPA drew
             sx, sy = anchor(src, _get(c, "FromName"), "Outputs")
             ex, ey = anchor(dst, _get(c, "ToName"), "Inputs")
             box = c.find(NS + "Segments")
-            old = [s.get("EndPoint") for s in box] if box is not None else []
-            ends = old and (old[0], old[-1]) == (f"{sx:g},{sy:g}", f"{ex:g},{ey:g}")
-            if ends:
-                continue  # route is still valid, keep what GPA drew
             if box is None:
                 box = ET.SubElement(c, NS + "Segments")
             for s in list(box):

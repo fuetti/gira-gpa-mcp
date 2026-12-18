@@ -46,7 +46,7 @@ def describe_page(prj: Project, page: Page) -> str:
     lines.append("Nodes (alias type 'name' [library]):")
     for n in sorted(page.nodes.values(), key=lambda n: al[n.id].zfill(4) if False else int(al[n.id][1:])):
         lib = prj.library(n)
-        lines.append(f"  {al[n.id]:>4} {short_type(n)} '{n.name}'" + (f" [{lib}]" if lib and not n.type.startswith("LogicModule.") else "") + _dp_text(prj, n))
+        lines.append(f"  {al[n.id]:>4} {short_type(n)} '{n.name}'" + (" (converter on an output)" if n.is_converter else "") + (f" [{lib}]" if lib and not n.type.startswith("LogicModule.") else "") + _dp_text(prj, n))
         wired_in = {c.dst_port for c in page.connections if c.dst == n.id}
         params = [
             f"{p.name}={p.value}"

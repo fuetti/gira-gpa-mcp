@@ -7,10 +7,10 @@ read-only diagnostic commands.
 Safety:
 * Only commands on ALLOWED_COMMANDS are ever sent. Everything that changes state (restartLogicEngine,
   DiagnosticSetValue, set*, doFirmwareUpdate, factoryReset, ...) is refused in code, not just by convention.
-* Credentials come from the environment (X1_HOST, X1_USER, X1_PASS) and are never logged or returned.
+* Credentials come from the environment or ~/.gira-x1.conf (see config.py) and are never logged or returned.
 * The login follows the X1 web UI: getPasswordSalt -> doAuthenticateSession (salted SHA-256, no plain password sent).
 
-The wire format was read from the X1's own web UI script. It has not yet been tested against a real device.
+The wire format was read from the X1's own web UI script. livepage.py turns the page into structured data.
 """
 from __future__ import annotations
 
@@ -19,10 +19,11 @@ import hashlib
 import http.cookiejar
 import json
 import os
-import ssl
 import time
 import urllib.error
 import urllib.request
+
+from .config import CONFIG_FILE, config_for, load_config, opener
 
 # Commands that only read. Keep this list short and explicit.
 ALLOWED_COMMANDS = frozenset({
@@ -46,6 +47,9 @@ FORBIDDEN_COMMANDS = frozenset({
     "setKeepAlive", "setKeepAliveDuration", "setPortSettings", "setDualNet", "setButtons",
     "gdsSetNewPasswordAsHash", "resetUploadSlot",
 })
+
+
+MIN_POLL_SECONDS = 5.0  # the web UI polls every 5 s; the X1 is not asked more often
 
 
 class X1WebError(RuntimeError):
@@ -93,28 +97,28 @@ def flatten_page(content) -> str:
 
 class X1Web:
     def __init__(self, host: str | None = None, user: str | None = None, password: str | None = None,
-                 use_https: bool = True, port: int | None = None, timeout: float = 20.0):
-        self.host = host or os.environ.get("X1_HOST")
-        self.user = user or os.environ.get("X1_WEB_USER") or os.environ.get("X1_USER") or "device"
-        self.password = password or os.environ.get("X1_WEB_PASS") or os.environ.get("X1_PASS")
+                 use_https: bool = True, port: int | None = None, timeout: float = 20.0,
+                 cert_sha256: str | None = None):
+        self.host, cfg = config_for(host)
+        self.user = user or os.environ.get("X1_WEB_USER") or os.environ.get("X1_USER") or cfg.get("user") or "device"
+        self.password = (password or os.environ.get("X1_WEB_PASS") or os.environ.get("X1_PASS")
+                         or cfg.get("password"))
+        pin = cert_sha256 or os.environ.get("X1_CERT_SHA256") or cfg.get("cert_sha256")
         if not (self.host and self.password):
-            raise X1WebError("Set X1_HOST and X1_PASS (and X1_USER if user management is on) in the MCP server environment.")
+            raise X1WebError(f"No X1 login: fill in {CONFIG_FILE} or set X1_HOST and X1_PASS (and X1_USER if user management is on).")
         scheme = "https" if use_https else "http"
         self.url = f"{scheme}://{self.host}{':' + str(port) if port else ''}/webservice"
         self.timeout = timeout
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE  # X1 uses a self-signed certificate
-        jar = http.cookiejar.CookieJar()
-        self._opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(jar), urllib.request.HTTPSHandler(context=ctx))
+        self._opener = opener(pin, urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self._logged_in = False
 
     # -- low level
     def request(self, command: str, data=None):
         if command in FORBIDDEN_COMMANDS or command not in ALLOWED_COMMANDS:
             raise X1WebError(f"Command '{command}' is not allowed (read-only server).")
-        body = json.dumps({"command": command, "data": data, "keepAlive": True}).encode("utf-8")
+        # like the web UI: no "data" key at all when there is none (the X1 answers 234 "Could not parse request" to null)
+        message = {"command": command, **({} if data is None else {"data": data}), "keepAlive": True}
+        body = json.dumps(message).encode("utf-8")
         req = urllib.request.Request(self.url, data=body, method="POST",
                                      headers={"Content-Type": "application/json"})
         try:
@@ -163,19 +167,14 @@ class X1Web:
         r = self.call("getLogicEnginePage")
         return r.get("content", r)
 
-    def watch_logic_page(self, seconds: float = 30.0, interval: float = 5.0, max_snapshots: int = 40):
-        """Poll the logic page like the web UI does (every 5 s) and return only the changes."""
+    def watch_logic_page(self, seconds: float = 30.0, interval: float = 5.0):
+        """Poll the logic page like the web UI does; yields (seconds since start, content tree), one per poll."""
         seconds = max(0.0, min(float(seconds), 300.0))
-        interval = max(2.0, float(interval))
-        snaps: list[tuple[float, str]] = []
+        interval = max(MIN_POLL_SECONDS, float(interval))
         t0 = time.time()
-        last = None
         while True:
-            text = flatten_page(self.logic_page())
-            if text != last:
-                snaps.append((round(time.time() - t0, 1), text))
-                last = text
-            if time.time() - t0 + interval > seconds or len(snaps) >= max_snapshots:
-                break
-            time.sleep(interval)
-        return snaps
+            start = time.time()
+            yield round(start - t0, 1), self.logic_page()
+            if start - t0 + interval > seconds:
+                return
+            time.sleep(max(0.0, start + interval - time.time()))

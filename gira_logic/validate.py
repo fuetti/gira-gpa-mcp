@@ -99,9 +99,10 @@ def validate_page(prj: Project, page: Page) -> list[Issue]:
                 add("warning", "W011", dst, f"Incompatible types: {_label(src)}.{c.src_port} ({sp.port_type}) -> .{c.dst_port} ({dp.port_type}); a type converter is probably missing.")
             else:
                 add("info", "I003", dst, f"Type change on connection {_label(src)}.{c.src_port} ({sp.port_type}) -> .{c.dst_port} ({dp.port_type}).")
-        if sp and not sp.connected:
+        hosts = {(n.parent_node, n.port_name) for n in page.nodes.values() if n.is_converter}
+        if sp and not sp.connected and not src.is_converter and (src.id, c.src_port) not in hosts:
             add("warning", "W001", src, f"Output '{c.src_port}' is wired but flagged IsConnected=False.")
-        if dp and not dp.connected:
+        if dp and not dp.connected and not dst.is_converter:
             add("warning", "W001", dst, f"Input '{c.dst_port}' is wired but flagged IsConnected=False.")
 
     for (nid, port), srcs in incoming.items():

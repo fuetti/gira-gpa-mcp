@@ -5,6 +5,7 @@ Users, passwords and rights are never read.
 """
 from __future__ import annotations
 
+import copy
 import io
 import re
 import zipfile
@@ -64,6 +65,12 @@ class Node:
     y: float
     inputs: list[Port] = field(default_factory=list)
     outputs: list[Port] = field(default_factory=list)
+    # converter blocks (inverter, send-by-change, type converter) hang on an output without any connection entity
+    is_converter: bool = False
+    previous_node: str = ""
+    next_node: str = ""
+    parent_node: str = ""
+    port_name: str = ""
 
     @property
     def datapoint(self) -> Port | None:
@@ -94,6 +101,8 @@ class Page:
     nodes: dict[str, Node] = field(default_factory=dict)
     connections: list[Connection] = field(default_factory=list)
     is_flag_active: bool = True  # raw IsActive flag of the page
+    # connections as stored; 'connections' additionally resolves the converter blocks (see expand_converters)
+    stored_connections: list[Connection] = field(default_factory=list)
 
     @property
     def assigned(self) -> bool:
@@ -131,6 +140,41 @@ class DataPoint:
             if g and g not in seen:
                 seen.append(g)
         return seen
+
+
+def expand_converters(page) -> list[Connection]:
+    """Stored connections plus converter chains, as the engine runs them.
+
+    Converter blocks (inverter, send-by-change, type converter) hang on an output without any connection entity.
+    Same rule as GPA when it builds the graph: each converter is fed by its predecessor, and the last converter of a
+    chain takes over all other connections of the parent's output. Synthetic connections have ids 'conv:<node>'.
+    """
+    stored = getattr(page, "stored_connections", None)
+    conns = list(page.connections if stored is None else stored)
+    converters = [n for n in page.nodes.values() if getattr(n, "is_converter", False)]
+    for n in converters:
+        prev = page.nodes.get(n.previous_node)
+        if prev is None or not n.inputs or not prev.outputs:
+            continue
+        port = prev.outputs[0].name if getattr(prev, "is_converter", False) else n.port_name
+        conns.append(Connection(f"conv:{n.id}", getattr(page, "id", ""), prev.id, n.id, port, n.inputs[0].name))
+    for n in converters:
+        if n.next_node or not n.outputs:
+            continue
+        first = next((x for x in converters if x.parent_node == n.parent_node and x.previous_node == n.parent_node
+                      and x.port_name == n.port_name), None)
+        if first is None:
+            continue
+        for i, c in enumerate(conns):
+            if (c.src, c.src_port) == (n.parent_node, n.port_name) and c.dst != first.id:
+                conns[i] = copy.copy(c)
+                conns[i].src, conns[i].src_port = n.id, n.outputs[0].name
+    return conns
+
+
+def effective_connections(page) -> list[tuple[str, str, str, str]]:
+    """(src node, src port, dst node, dst port) as the engine runs them."""
+    return [(c.src, c.src_port, c.dst, c.dst_port) for c in expand_converters(page)]
 
 
 class Project:
@@ -195,7 +239,7 @@ class Project:
             m = _CONN_RE.search(n)
             if m and m.group(1) in self.pages:
                 e = self._xml(n)
-                self.pages[m.group(1)].connections.append(
+                self.pages[m.group(1)].stored_connections.append(
                     Connection(
                         id=_t(e, "EntityId"),
                         page_id=m.group(1),
@@ -205,6 +249,8 @@ class Project:
                         dst_port=_t(e, "ToName"),
                     )
                 )
+        for page in self.pages.values():
+            page.connections = expand_converters(page)
 
     @staticmethod
     def _parse_ports(el: ET.Element | None, is_input: bool) -> list[Port]:
@@ -245,6 +291,11 @@ class Project:
             y=y,
             inputs=self._parse_ports(e.find(NS + "Inputs"), True),
             outputs=self._parse_ports(e.find(NS + "Outputs"), False),
+            is_converter=_t(e, "IsConverter").lower() == "true",
+            previous_node=_t(e, "PreviousNode"),
+            next_node=_t(e, "NextNode"),
+            parent_node=_t(e, "ParentNode"),
+            port_name=_t(e, "PortName"),
         )
 
     # -------------------------------------------------------------- data points

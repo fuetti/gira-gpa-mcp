@@ -1,13 +1,17 @@
-﻿# gira-gpa-mcp — logic analysis and offline editing for Gira X1 / GPA projects
+﻿# gira-gpa-mcp — logic analysis, editing and live checks for Gira X1 / GPA projects
 
-> **Inoffizielles Projekt, Nutzung auf eigenes Risiko.** Dieses Projekt steht in keiner Verbindung zu Gira und wird von Gira weder unterstützt noch geprüft. "Gira", "Gira X1" und "Gira Project Assistant" sind Marken ihrer Inhaber. Dateiformat und Schnittstellen wurden durch Analyse ermittelt, sind nicht offiziell dokumentiert und können sich mit jedem Update ändern. Die Prüfergebnisse können falsch oder unvollständig sein und ersetzen keine Prüfung durch eine Elektrofachkraft. Die Live-Funktionen melden sich an deiner Anlage an und sind bisher nicht an einem echten Gerät getestet. Sicherheitsrelevante Funktionen (Alarm, Wasser, Heizung) solltest du immer selbst prüfen. Es wird keine Gewähr übernommen.
+> **Inoffizielles Projekt, Nutzung auf eigenes Risiko.** Dieses Projekt steht in keiner Verbindung zu Gira und wird von Gira weder unterstützt noch geprüft. "Gira", "Gira X1" und "Gira Project Assistant" sind Marken ihrer Inhaber. Dateiformat und Schnittstellen wurden durch Analyse ermittelt, sind nicht offiziell dokumentiert und können sich mit jedem Update ändern. Die Prüfergebnisse können falsch oder unvollständig sein und ersetzen keine Prüfung durch eine Elektrofachkraft. **Der experimentelle Upload schreibt direkt auf deine Anlage.** Er kann Logik, Alarm-, Wasser- oder Heizfunktionen und Anmeldungen außer Betrieb setzen. Benutze ihn nur mit einem aktuellen GPA-Projekt als Rückweg. Es wird keine Gewähr übernommen.
 
 MCP server (Python 3.10+, **no third-party dependencies**) that lets an AI assistant read, understand and check
 the logic pages of a Gira Project Assistant project or of the project running on a Gira X1.
 
-**Nothing is written to the X1, and no existing file is changed.** Editing happens in memory and is saved to a new
-file that you open in GPA. Towards the X1 the server only sends the `HTTP GET` of the export endpoint and, for the
-live tools, the web-UI login plus allow-listed read commands (see below).
+What it does, and what it writes:
+
+| Part | Writes? |
+|---|---|
+| MCP server (analysis, editing, live reading) | **Never writes to the X1** and never changes an existing file; edits go to a new file |
+| `x1_upload.py` (separate script, not an MCP tool) | **Writes to the X1**, only interactively in a terminal after two typed confirmations |
+
 Users, passwords and access rights in the project are not parsed.
 
 ## Tested versions
@@ -16,15 +20,15 @@ These are the versions the project was actually run against. Other versions may 
 
 | Component | Version | What was tested |
 |---|---|---|
-| Gira X1 firmware | 2.8.874.0 | project export via `HTTP GET` |
+| Gira X1 firmware | 2.8.874.0 | export, live reading of the logic page, upload (see "Direct upload") |
 | Gira Project Assistant | 6.0.0.9058 | format and node semantics analysed; X1 export (project version 6.0.0, data model 51.0) loads and validates |
 | Older project file | version 5.0.1, data model 38.0 | a `.gpa` file loads and validates |
 | Node library `LogicModule.Nodes` | 1.2.107 | basis of the behaviour assumed by rules such as `W017` |
 | Python | 3.10 (Windows 11) | server and tests |
 
-**Not tested on a real device:** the live tools (`x1_logic_page`, `x1_logic_watch`, `x1_read`). Their protocol was read
-from the X1 web UI (app version 1.0.0-build.1532) and checked against a local mock only. GPA 5.2 was not analysed, and
-no other devices (for example HomeServer or One Server) were tried.
+Export, the live tools for the logic page and the upload were run against one real X1 with this firmware. The other
+`x1_read` commands were not tried there. GPA 5.2 was not analysed, and no other devices (for example HomeServer or One
+Server) were tried.
 
 ## Tools
 
@@ -53,6 +57,8 @@ no other devices (for example HomeServer or One Server) were tried.
 Workflow: `load_project` with your **current** `.gpa` (saved from GPA), `edit_logic`, `save_project`, then open the new
 file in GPA, review and commission it there. Commissioning an outdated file replaces newer logic on the X1.
 
+* Converter blocks on an output (inverter, send-by-change, type converter) are read and shown, but can only be
+  added or removed in GPA.
 * New and copied pages are **parked** (assigned to no device, so they do not run) until `assign_page`.
 * New nodes are cloned from a node of the same type in the project; types the project does not use yet cannot be
   added. Cloned parameters keep the template's values unless you set them.
@@ -101,23 +107,54 @@ project so they report no errors on working projects. Several sources feeding on
 Tests: `negative_test.py` (E001–E004) and `negative_test_rules2.py` (W009, W011–W015) break a copy on purpose
 and assert that the finding appears.
 
-## Live access to the X1 (read-only, not yet tested on a real device)
+## Live access to the X1 (read-only)
 
-The X1 web UI has a **Logic** page (`/logic`) fed by the web-service command `getLogicEnginePage` (the UI polls it every
-5 s). The wire format was read from the X1's own web UI script and is exercised only against a local mock
-(`test_live.py`); the first real run may show differences.
+The X1 web UI has a **Logic** page (`/logic`). While it is open it sends `POST /webservice` with the command
+`getLogicEnginePage` every 5 s (skipped while the previous request is still running). The answer is a UI content tree:
+general status, node packages and one panel per logic page with every node's last execution time, current input and
+output values and connections. It can be about 1 MB. `gira_logic/livepage.py` parses it.
 
 | Tool | What it does |
 |---|---|
-| `x1_logic_page` | one snapshot of the logic page as text (`raw=true` for the JSON tree) |
-| `x1_logic_watch` | polls the page for up to 300 s and reports only changes |
+| `x1_logic_status` | overview per page, or per node: last execution, values, connections; `since` marks what ran |
+| `x1_logic_watch` | polls (at most every 5 s, up to 300 s) and reports which nodes ran / which values changed |
+| `x1_logic_verify` | compares the running logic with the loaded project: pages, nodes, versions, wires, fixed inputs |
+| `x1_logic_page` | the page as text or JSON (`raw=true`), optionally one `page` |
 | `x1_read` | one allow-listed read command (`getDeviceInfo`, `GetDiagnosticDeviceList`, ...) |
 
-Login follows the web UI (`getPasswordSalt` then `doAuthenticateSession` with a salted SHA-256 token, the password is
-never sent in clear). Env: `X1_HOST`, `X1_PASS`, and `X1_USER` only if user management is on (default user `device`).
-Only commands on an allow-list are sent; `restartLogicEngine`, `DiagnosticSetValue`, every `set*` command,
-`factoryReset` and `doFirmwareUpdate` are refused in code (`gira_logic/live.py`). The GDS WebSocket API
-(`wss://<x1>:4432/gds/api`: process view, value-change events) is not implemented yet.
+What it can prove: the engine has these pages and nodes loaded since "configuration loaded"; a node was processed at
+the shown time; a port has that value now. What it cannot: that a telegram reached the bus, that an output changed, or
+anything about earlier executions and short pulses between two polls. Parameters and data point bindings are not on the
+page. Two nodes with the same name on a page can only be told apart by their order.
+
+Keys, tokens and passwords in values are masked (best effort). Login follows the web UI (`getPasswordSalt` then
+`doAuthenticateSession` with a salted SHA-256 token, the password is never sent in clear). Env: `X1_HOST`, `X1_PASS`,
+and `X1_USER` only if user management is on (default user `device`). Only commands on an allow-list are sent;
+`restartLogicEngine`, `DiagnosticSetValue`, every `set*` command, `factoryReset` and `doFirmwareUpdate` are refused in
+code (`gira_logic/live.py`). The GDS WebSocket API (`wss://<x1>:4432/gds/api`) is not implemented yet.
+
+Tests (local mocks, synthetic data): `test_live.py`, `test_livepage.py`.
+
+## Direct upload without GPA (experimental, at your own risk)
+
+`x1_upload.py` sends a project to the X1 the way GPA does (`POST /configuration/operations/import`). Before that it
+builds the runtime files the logic engine reads, after checking that it can reproduce those of the unchanged project
+byte for byte, and saves a backup of the current project next to the repository folder (`../backups`).
+
+Tested on one X1 (firmware 2.8.874.0), twice:
+
+1. the unchanged project: accepted (HTTP 200), export afterwards identical;
+2. one new active page with two OR gates and no data points: loaded by the engine without a restart.
+
+**Not tested:** data point nodes, changed or deleted nodes and pages, whether edited logic switches correctly,
+`--restore`, and what the next commissioning from GPA does with changes it does not know about (it may overwrite
+them). GPA's other commissioning steps are not performed.
+
+```powershell
+python x1_upload.py                      # unchanged project (first test on your device)
+python x1_upload.py edited.zip           # edited export (load_project "x1", edit_logic, save_project)
+python x1_upload.py --restore backup.zip # send a saved backup (untested)
+```
 
 ## Use
 
@@ -141,7 +178,10 @@ Claude Desktop (`claude_desktop_config.json`):
 }
 ```
 
-The X1 variables are only needed for `load_project source="x1"`; for files they can be omitted.
+The X1 variables are only needed for access to the X1; for files they can be omitted. Instead of variables you can
+put the login into `~/.gira-x1.conf` (plain text, one `key=value` per line: `host`, `user`, `password`, `cert_sha256`,
+optionally `export_user` / `export_password`). With `cert_sha256` set, only that certificate is accepted.
+`python x1_logic.py --setup` creates the file; `python x1_logic.py` prints the logic page.
 Optional: `GIRA_CACHE_DIR` stores the downloaded export as `x1_export.zip`.
 
 Test without a client: `python smoke_test.py <export.zip>`.

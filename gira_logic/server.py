@@ -1,0 +1,457 @@
+"""Minimal MCP server (JSON-RPC 2.0 over stdio, newline-delimited) for read-only Gira logic analysis.
+
+No third-party dependencies. Every tool is read-only: nothing is written to the project or to the X1.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import traceback
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from . import knx, live, x1
+from .describe import describe_page, mermaid, short_type
+from .project import Project
+from .validate import summarize, validate_page, validate_project
+
+SERVER_INFO = {"name": "gira-gpa-logic", "version": "0.2.0"}
+MAX_CHARS = 40000
+
+_state: dict[str, Project | None] = {"prj": None}
+
+TOOLS = [
+    {
+        "name": "load_project",
+        "description": (
+            "Load a Gira project for analysis (read-only). source='x1' downloads the active project from the "
+            "Gira X1 configured via env X1_HOST/X1_USER/X1_PASS (HTTP GET only). Otherwise source is the path of a "
+            ".gpa file or an X1 export ZIP. Must be called before the other tools."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"source": {"type": "string", "description": "'x1' or a file path"}},
+            "required": ["source"],
+        },
+    },
+    {
+        "name": "list_logic_pages",
+        "description": "List all logic pages with node/connection counts and active state.",
+        "inputSchema": {"type": "object", "properties": {"filter": {"type": "string"}}},
+    },
+    {
+        "name": "describe_logic_page",
+        "description": (
+            "Describe one logic page: every node (alias, type, name, bound data point with KNX group address and "
+            "R/W/E capabilities, fixed parameters) and every connection. Page can be given by name (substring ok) or id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"page": {"type": "string"}},
+            "required": ["page"],
+        },
+    },
+    {
+        "name": "validate_logic",
+        "description": (
+            "Static checks. Without 'page' checks the whole project. Findings carry a code: E=error (structurally "
+            "broken), W=warning (likely dead/mistaken logic), I=info. Codes: E001 dangling connection, E002 unknown "
+            "port, E003 missing data point, E004 missing node library, E007 data point node unbound, W001/W002 "
+            "IsConnected flag mismatch, W003 write to non-writable data point, W004 input without source/value, "
+            "W005 isolated node, W006 feedback loop in a page, W008 loop across data points/pages, W009 gate "
+            "input not wired, W010 wired input hidden by InputCount, W011 incompatible port types, W012 port type "
+            "vs data point type, W013 dead branch (output unused), W014 node never triggered, W015 disabled data "
+            "point, I001-I008 informational."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page": {"type": "string"},
+                "min_severity": {"type": "string", "enum": ["info", "warning", "error"], "default": "warning"},
+                "codes": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "find_datapoints",
+        "description": "Search KNX/internal data points by name (case-insensitive substring). Returns group addresses and capabilities.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 30}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "datapoint_usage",
+        "description": "Which logic pages/nodes read (DatapointEvent) or write (DatapointAction) data points whose name matches the query.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "list_node_types",
+        "description": "Node types used in the project with counts, ports and the pages using them; shows what building blocks exist.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "list_group_addresses",
+        "description": (
+            "Join table for end-to-end analysis with a KNX bus tool: every KNX group address (main/middle/sub) the "
+            "logic touches, the data points behind it, which pages SEND on it (DatapointAction, write GA) and which "
+            "pages it TRIGGERS (DatapointEvent, read/listener GA). format='json' for machine use."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"prefix": {"type": "string", "description": "GA prefix, e.g. '8/4'"},
+                           "format": {"type": "string", "enum": ["text", "json"], "default": "text"}},
+        },
+    },
+    {
+        "name": "trace_group_address",
+        "description": (
+            "What happens in the logic when a telegram arrives on the group address? Follows the connected pages "
+            "to every DatapointAction it can cause (with the node chain) and, up to 'depth' hops, re-triggered "
+            "pages via the same data point. direction='from' = effects of a telegram, 'to' = which sources can make "
+            "the logic send on this address."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ga": {"type": "string"}, "direction": {"type": "string", "enum": ["from", "to"], "default": "from"},
+                           "depth": {"type": "integer", "default": 2}, "include_inactive": {"type": "boolean", "default": False}},
+            "required": ["ga"],
+        },
+    },
+    {
+        "name": "list_node_libraries",
+        "description": "Node libraries (built-in LogicModule and custom/3rd-party) contained in the project with version and number of nodes using them.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "x1_logic_page",
+        "description": (
+            "LIVE, read-only: fetch the logic engine page of the Gira X1 web UI (the page behind /logic, command "
+            "getLogicEnginePage) and return it as readable text. Needs env X1_HOST and X1_PASS (and X1_USER if user "
+            "management is on; default user 'device'). Set raw=true for the unprocessed JSON content tree."
+        ),
+        "inputSchema": {"type": "object", "properties": {"raw": {"type": "boolean"}}},
+    },
+    {
+        "name": "x1_logic_watch",
+        "description": (
+            "LIVE, read-only: poll the X1 logic page every few seconds (like the web UI) for up to 300 s and report "
+            "only when the content changed, with seconds since start. Use it to see what the logic does after a trigger."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "seconds": {"type": "number", "description": "total watch time, default 30, max 300"},
+                "interval": {"type": "number", "description": "poll interval in seconds, default 5, min 2"},
+            },
+        },
+    },
+    {
+        "name": "x1_read",
+        "description": (
+            "LIVE, read-only: send one allow-listed read command to the X1 web service "
+            "(getDeviceInfo, GetAppStatusInformation, GetDiagnosticDeviceList, getDiagnosticPage, "
+            "GetDiagnosticHistoryData, DiagnosticGetValue). Parameters of the diagnostic commands are not documented; "
+            "pass them in data if known. State-changing commands are refused in code."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "enum": sorted(live.ALLOWED_COMMANDS - {"getPasswordSalt", "doAuthenticateSession", "doCloseSession", "getLogfile", "getLogicEnginePage"})},
+                "data": {"type": "object"},
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "page_graph_mermaid",
+        "description": "Mermaid flowchart of a logic page for visualisation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"page": {"type": "string"}},
+            "required": ["page"],
+        },
+    },
+]
+
+
+def _prj() -> Project:
+    p = _state["prj"]
+    if p is None:
+        raise RuntimeError("No project loaded. Call load_project first.")
+    return p
+
+
+def _page(key: str):
+    p = _prj()
+    page = p.find_page(key)
+    if page is None:
+        names = sorted(x.name for x in p.pages.values() if key.lower() in x.name.lower()) or sorted(
+            x.name for x in p.pages.values()
+        )
+        raise RuntimeError(f"Page '{key}' not found or ambiguous. Candidates: {names[:15]}")
+    return page
+
+
+def _cap(text: str) -> str:
+    return text if len(text) <= MAX_CHARS else text[:MAX_CHARS] + f"\n... [truncated, {len(text) - MAX_CHARS} more chars]"
+
+
+# --------------------------------------------------------------------- tools
+def t_load_project(a: dict) -> str:
+    src = a["source"]
+    if src.strip().lower() == "x1":
+        data = x1.fetch_export()
+        label = f"X1 {os.environ.get('X1_HOST')}"
+        cache = os.environ.get("GIRA_CACHE_DIR")
+        if cache:
+            Path(cache).mkdir(parents=True, exist_ok=True)
+            Path(cache, "x1_export.zip").write_bytes(data)
+    else:
+        data = Path(src).expanduser().read_bytes()
+        label = src
+    prj = Project(data, label)
+    _state["prj"] = prj
+    nodes = sum(len(p.nodes) for p in prj.pages.values())
+    conns = sum(len(p.connections) for p in prj.pages.values())
+    return (
+        f"Loaded {label}: project {prj.project_id}, {len(prj.pages)} logic pages, {nodes} nodes, "
+        f"{conns} connections, {len(prj.file_containers)} node libraries. Read-only."
+    )
+
+
+def t_list_logic_pages(a: dict) -> str:
+    prj, f = _prj(), (a.get("filter") or "").lower()
+    rows = []
+    for p in sorted(prj.pages.values(), key=lambda p: p.name.lower()):
+        if f and f not in p.name.lower():
+            continue
+        rows.append(f"{p.name}  | {p.state} | nodes={len(p.nodes)} conns={len(p.connections)} | id={p.id}")
+    return "\n".join(rows) or "No pages."
+
+
+def t_describe_logic_page(a: dict) -> str:
+    return _cap(describe_page(_prj(), _page(a["page"])))
+
+
+_ORDER = {"info": 0, "warning": 1, "error": 2}
+
+
+def t_validate_logic(a: dict) -> str:
+    prj = _prj()
+    issues = validate_page(prj, _page(a["page"])) if a.get("page") else validate_project(prj)
+    min_sev = _ORDER[a.get("min_severity", "warning")]
+    codes = {c.upper() for c in a.get("codes") or []}
+    shown = [i for i in issues if _ORDER[i.severity] >= min_sev and (not codes or i.code in codes)]
+    shown.sort(key=lambda i: (-_ORDER[i.severity], i.page, i.code))
+    head = {"total_by_severity": summarize(issues), "by_code": dict(Counter(i.code for i in issues)), "shown": len(shown)}
+    return _cap(json.dumps(head) + "\n" + "\n".join(f"[{i.severity[0].upper()}:{i.code}] {i.page} | {i.node} | {i.message}" for i in shown))
+
+
+def t_find_datapoints(a: dict) -> str:
+    res = _prj().search_datapoints(a["query"], int(a.get("limit", 30)))
+    if not res:
+        return "No KNX/internal data point matches. (Device data points are not searched.)"
+    return "\n".join(
+        f"{d.name} | {d.kind.replace('datapoints', '')} | {d.value_type} {d.dpt} | GA write={d.write_ga or '-'} read={d.read_ga or '-'} | "
+        f"R={d.read} W={d.write} E={d.event}"
+        for d in res
+    )
+
+
+def t_datapoint_usage(a: dict) -> str:
+    prj, q = _prj(), a["query"].lower()
+    usage: dict[str, list[str]] = defaultdict(list)
+    for page in prj.pages.values():
+        for n in page.nodes.values():
+            port = n.datapoint
+            if not port:
+                continue
+            dp = prj.datapoint(port.datapoint_path)
+            if dp and q in dp.name.lower():
+                role = "WRITES" if n.type.endswith("DatapointAction") else "READS" if n.type.endswith("DatapointEvent") else short_type(n)
+                usage[dp.name].append(f"{role} in page '{page.name}'{'' if page.active else ' (' + page.state.lower() + ', not running)'} node '{n.name}'")
+    if not usage:
+        return "No logic node uses a matching data point."
+    return _cap("\n".join(f"{name}\n    " + "\n    ".join(sorted(set(u))) for name, u in sorted(usage.items())))
+
+
+def t_list_node_types(a: dict) -> str:
+    prj = _prj()
+    cnt: Counter = Counter()
+    ports: dict[str, tuple[list[str], list[str]]] = {}
+    pages: dict[str, set[str]] = defaultdict(set)
+    for page in prj.pages.values():
+        for n in page.nodes.values():
+            cnt[n.type] += 1
+            pages[n.type].add(page.name)
+            ports.setdefault(
+                n.type,
+                ([p.name for p in n.inputs if not p.datapoint_path], [p.name for p in n.outputs]),
+            )
+    lines = []
+    for t, c in cnt.most_common():
+        i, o = ports[t]
+        lines.append(f"{t} x{c} (pages={len(pages[t])}) in={i} out={o}")
+    return _cap("\n".join(lines))
+
+
+def t_list_group_addresses(a: dict) -> str:
+    rows = knx.ga_table(_prj(), a.get("prefix") or "")
+    if a.get("format") == "json":
+        return _cap(json.dumps(rows, ensure_ascii=False))
+    lines = []
+    for r in rows:
+        s = "; ".join(f"{x['page']}:{x['node'][:30]}" for x in r["logic_sends_here"][:4])
+        t = "; ".join(f"{x['page']}:{x['node'][:30]}" for x in r["logic_triggered_by_here"][:4])
+        lines.append(f"{r['ga']} | {','.join(r['dpt'])} | {' / '.join(r['datapoints'])[:70]} | sends: {s or '-'} | triggers: {t or '-'}")
+    return _cap(f"{len(rows)} group addresses\n" + "\n".join(lines))
+
+
+def t_trace_group_address(a: dict) -> str:
+    prj, ga = _prj(), a["ga"].strip()
+    inc = bool(a.get("include_inactive", False))
+    if a.get("direction", "from") == "to":
+        r = knx.trace_to_ga(prj, ga, inc)
+        if not r["causes"]:
+            return f"No active logic page sends on {ga}."
+        return _cap(f"Logic sends on {ga} because of:\n" + "\n".join(
+            f"  page '{c['page']}': {c['chain']}   (source GAs {c['source_group_addresses']})" for c in r["causes"]))
+    r = knx.trace_from_ga(prj, ga, int(a.get("depth", 2)), inc)
+    if not r["effects"]:
+        return f"No active logic page is triggered by {ga}."
+    return _cap(f"A telegram on {ga} causes:\n" + "\n".join(
+        f"  hop {e['hop']} page '{e['page']}' ({e['trigger']}): {e['chain']} => writes '{e['writes']}' "
+        + (f"to GA {e['to_group_addresses'][0]}" if e['to_group_addresses'] else "(internal only, no GA)")
+        for e in r["effects"]))
+
+
+def t_list_node_libraries(a: dict) -> str:
+    prj = _prj()
+    use: Counter = Counter()
+    for page in prj.pages.values():
+        for n in page.nodes.values():
+            use[n.file_container_id] += 1
+    lines = [f"{v['file']} {v['version']} | nodes={use.get(k, 0)}" for k, v in sorted(prj.file_containers.items(), key=lambda kv: kv[1]['file'])]
+    return "\n".join(lines)
+
+
+def t_page_graph_mermaid(a: dict) -> str:
+    return _cap(mermaid(_prj(), _page(a["page"])))
+
+
+def _x1web() -> "live.X1Web":
+    return live.X1Web()
+
+
+def t_x1_logic_page(a: dict) -> str:
+    w = _x1web()
+    try:
+        content = w.logic_page()
+    finally:
+        w.logout()
+    if a.get("raw"):
+        return _cap(json.dumps(content, ensure_ascii=False, indent=1))
+    return _cap(live.flatten_page(content) or "(logic page is empty)")
+
+
+def t_x1_logic_watch(a: dict) -> str:
+    w = _x1web()
+    try:
+        snaps = w.watch_logic_page(a.get("seconds", 30), a.get("interval", 5))
+    finally:
+        w.logout()
+    if not snaps:
+        return "(no content)"
+    parts = [f"--- t={t}s ---\n{txt}" for t, txt in snaps]
+    return _cap(f"{len(snaps)} distinct state(s)\n" + "\n".join(parts))
+
+
+def t_x1_read(a: dict) -> str:
+    cmd = a["command"]
+    w = _x1web()
+    try:
+        r = w.call(cmd, a.get("data"))
+    finally:
+        w.logout()
+    return _cap(json.dumps(r, ensure_ascii=False, indent=1))
+
+
+HANDLERS = {
+    "load_project": t_load_project,
+    "list_logic_pages": t_list_logic_pages,
+    "describe_logic_page": t_describe_logic_page,
+    "validate_logic": t_validate_logic,
+    "find_datapoints": t_find_datapoints,
+    "datapoint_usage": t_datapoint_usage,
+    "list_node_types": t_list_node_types,
+    "page_graph_mermaid": t_page_graph_mermaid,
+    "list_group_addresses": t_list_group_addresses,
+    "trace_group_address": t_trace_group_address,
+    "list_node_libraries": t_list_node_libraries,
+    "x1_logic_page": t_x1_logic_page,
+    "x1_logic_watch": t_x1_logic_watch,
+    "x1_read": t_x1_read,
+}
+
+
+# ------------------------------------------------------------------ protocol
+def _send(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def handle(msg: dict) -> None:
+    method, mid = msg.get("method"), msg.get("id")
+    if mid is None:  # notification
+        return
+    try:
+        if method == "initialize":
+            client_ver = (msg.get("params") or {}).get("protocolVersion", "2025-06-18")
+            _send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": client_ver,
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+            }})
+        elif method == "ping":
+            _send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        elif method == "tools/list":
+            _send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+        elif method == "tools/call":
+            p = msg.get("params") or {}
+            fn = HANDLERS.get(p.get("name"))
+            if fn is None:
+                _send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool {p.get('name')}"}})
+                return
+            try:
+                text, is_err = fn(p.get("arguments") or {}), False
+            except Exception as e:  # tool errors are reported in-band so the model can react
+                text, is_err = f"{type(e).__name__}: {e}", True
+                sys.stderr.write(traceback.format_exc())
+            _send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}], "isError": is_err}})
+        else:
+            _send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+    except Exception as e:  # pragma: no cover
+        _send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(e)}})
+
+
+def main() -> None:
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    for line in sys.stdin:
+        line = line.strip()
+        if line:
+            try:
+                handle(json.loads(line))
+            except json.JSONDecodeError:
+                _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+
+
+if __name__ == "__main__":
+    main()

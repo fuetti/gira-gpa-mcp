@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.zip
+*.gpa
+.env
+x1_export*
+

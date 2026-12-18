@@ -98,11 +98,11 @@ source or value · `W005` isolated node · `W008` loop across data points/pages 
 `W015` bound data point is disabled · `W016` KNX data point without any group address · `W017` switch data point fed only by edge-detector outputs
 (`RisingEdge`/`FallingEdge` emit TRUE only, verified in the decompiled node library), so the logic can never write FALSE.
 
-Info: `I001`–`I008` (empty/inactive page, type change inside a family, several active writers, fan-in, a data point
+Info: `I001`–`I009` (page without device, empty/inactive page, type change inside a family, several active writers, fan-in, a data point
 that is read and written back through the logic …).
 
 Calibration: the rules were tuned on a real X1 project (31 pages, 844 nodes, 925 connections) and a second small
-project so they report no errors on working projects. Several sources feeding one input is legal in GPA
+project so they report no errors on pages that run. Several sources feeding one input is legal in GPA
 (only `I007`). Type families come from the connections found there; `ANY` is never flagged.
 
 Tests: `negative_test.py` (E001–E004) and `negative_test_rules2.py` (W009, W011–W015) break a copy on purpose

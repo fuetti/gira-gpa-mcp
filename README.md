@@ -87,10 +87,11 @@ to lint it completely. Old/alternative versions of a logic are typically parked 
 ### Check codes
 
 Errors: `E001` dangling connection · `E002` unknown port · `E003` missing data point · `E004` missing node library ·
-`E005` duplicate connection id · `E007` data point node unbound.
+`E005` duplicate connection id · `E006` feedback loop inside a page (GPA cannot commission it) · `E007` data point
+node unbound · `E008` converter block attached to nothing.
 
 Warnings: `W001`/`W002` IsConnected flag mismatch · `W003` write to non-writable data point · `W004` input without
-source or value · `W005` isolated node · `W006` feedback loop inside a page · `W008` loop across data points/pages ·
+source or value · `W005` isolated node · `W008` loop across data points/pages ·
 `W009` gate input not wired (InputCount larger than wired inputs) · `W010` wired input hidden by InputCount ·
 `W011` incompatible port types (bool/number/text/time family) · `W012` node port type vs data point value type ·
 `W013` dead branch (fed node whose output is unused) · `W014` node drives others but is never triggered ·
@@ -128,7 +129,7 @@ anything about earlier executions and short pulses between two polls. Parameters
 page. Two nodes with the same name on a page can only be told apart by their order.
 
 Keys, tokens and passwords in values are masked (best effort). Login follows the web UI (`getPasswordSalt` then
-`doAuthenticateSession` with a salted SHA-256 token, the password is never sent in clear). Env: `X1_HOST`, `X1_PASS`,
+`doAuthenticateSession` with a salted SHA-256 token, this web login never sends the password itself). Export and upload use HTTP Basic authentication, so there the password goes over the TLS connection; pin the certificate. Env: `X1_HOST`, `X1_PASS`,
 and `X1_USER` only if user management is on (default user `device`). Only commands on an allow-list are sent;
 `restartLogicEngine`, `DiagnosticSetValue`, every `set*` command, `factoryReset` and `doFirmwareUpdate` are refused in
 code (`gira_logic/live.py`). The GDS WebSocket API (`wss://<x1>:4432/gds/api`) is not implemented yet.
@@ -192,7 +193,7 @@ The X1 variables are only needed for access to the X1; for files they can be omi
 put the login into `~/.gira-x1.conf` (plain text, one `key=value` per line: `host`, `user`, `password`, `cert_sha256`,
 optionally `export_user` / `export_password`). With `cert_sha256` set, only that certificate is accepted.
 `python x1_logic.py --setup` creates the file; `python x1_logic.py` prints the logic page.
-Optional: `GIRA_CACHE_DIR` stores the downloaded export as `x1_export.zip`.
+Optional: `GIRA_CACHE_DIR` stores the downloaded export as `x1_export.zip` (each download overwrites the file; it contains the whole project).
 
 Test without a client: `python smoke_test.py <export.zip>`.
 

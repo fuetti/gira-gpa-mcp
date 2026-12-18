@@ -7,6 +7,9 @@ from pathlib import Path
 from gira_logic.edit import EditError, LogicEditor
 from gira_logic.project import Project
 from gira_logic.validate import summarize, validate_page, validate_project
+from gira_logic import config  # noqa: E402
+
+config.CONFIG_FILE = __import__("pathlib").Path("no-such-config")  # never use a real login in tests
 
 data = Path(sys.argv[1]).read_bytes()
 before = Project(data)

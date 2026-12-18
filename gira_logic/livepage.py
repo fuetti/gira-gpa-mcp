@@ -16,14 +16,16 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .project import effective_connections
 
-_SECRET_NAME = r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|appid|client[_-]?secret|secret|passwor[dt]|passwd|pwd|authorization|credential|x-api-key)"
-_SECRET_PORT = re.compile("(?i)" + _SECRET_NAME)
+_SECRET_NAME = r"(?:x-auth(?:-token|-key)?|access[_-]?key|kennwort|api[_-]?key|access[_-]?token|refresh[_-]?token|token|appid|client[_-]?secret|secret|passwor[dt]|passwd|pwd|authorization|credential|x-api-key)"
+_SECRET_PORT = re.compile("(?i)" + _SECRET_NAME + r"|schl(?:ü|ue)ssel|^\s*(?:key|pass)\s*$")
 _MASKS = [
-    re.compile(r"(?i)([?&;](?:key|sig|auth|code)=)[^&\s\"'<>]+"),
+    re.compile(r"(?i)([?&;](?:key|sig|auth|code|pass)=)[^&\s\"'<>]+"),
+    # a quoted value may contain spaces
+    re.compile(r"(?i)(" + _SECRET_NAME + r"\"\s*:\s*\")(?!\*\*\*\")(?:[^\"\\]|\\.)+(?=\")"),
     re.compile(r"(?i)(" + _SECRET_NAME + r"\"?\s*[=:]\s*\"?(?:(?:bearer|basic)\s+)?)(?!\*\*\*|null\b|bearer\b|basic\b)[^&\s\"'<>,;}]+"),
     re.compile(r"(?i)(\b(?:bearer|basic)\s+)(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(r"(://)[^/\s:@\"']+:[^/\s@\"']+(?=@)"),
@@ -37,14 +39,19 @@ def mask(text: str) -> str:
     return text
 
 
+def mask_value(port_name: str, value: str) -> str:
+    """A fixed parameter value as it may be shown."""
+    return "***" if value and _SECRET_PORT.search(port_name) else mask(value)
+
+
 def mask_tree(o):
     """Masked copy of a content tree; values of ports named like a secret are hidden completely."""
     if isinstance(o, str):
         return mask(o)
     if isinstance(o, list):
-        if (len(o) == 3 and all(isinstance(c, dict) and isinstance(c.get("value"), str) for c in o)
+        if (len(o) == 3 and all(isinstance(c, dict) for c in o) and all(isinstance(c.get("value"), str) for c in o[:2])
                 and _SECRET_PORT.search(o[0]["value"]) and o[1]["value"] not in ("", "null")):
-            return [o[0], {**o[1], "value": "***"}, {**o[2], "value": mask(o[2]["value"])}]
+            return [o[0], {**o[1], "value": "***"}, mask_tree(o[2])]
         return [mask_tree(x) for x in o]
     if isinstance(o, dict):
         return {k: mask_tree(v) for k, v in o.items()}
@@ -64,6 +71,8 @@ def parse_time(s: str | None) -> datetime | None:
 
 
 def stamp(t: datetime | None) -> str:
+    if t and t.tzinfo:
+        t = t.astimezone(timezone.utc)
     return t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z" if t else "-"
 
 

@@ -134,7 +134,7 @@ class X1Web:
             raise X1WebError(f"Answer to {command} is not JSON (first 120 chars: {raw[:120]!r})") from None
         if not isinstance(obj, dict):
             raise X1WebError(f"Unexpected answer to {command}")
-        if obj.get("error") and not isinstance(obj.get("data"), dict):
+        if obj.get("error"):
             raise X1WebError(f"{command} failed: id={obj.get('id')} {str(obj.get('error'))[:200]}")
         return obj["data"] if isinstance(obj.get("data"), dict) else obj
 

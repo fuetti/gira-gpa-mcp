@@ -149,7 +149,9 @@ def validate_page(prj: Project, page: Page) -> list[Issue]:
         if n.type.endswith(("AndGate", "OrGate")) and cnt_p and (cnt_p.value or "").isdigit():
             count = int(cnt_p.value)
             wired_idx = {int(m.group(1)) for (nid, port) in incoming if nid == n.id and (m := re.fullmatch(r"Input(\d+)", port))}
-            missing = [i for i in range(1, count + 1) if i not in wired_idx]
+            fixed = {i for i in range(1, count + 1)
+                     if (p := n.port(f"Input{i}", True)) is not None and not p.is_null and p.value is not None}
+            missing = [i for i in range(1, count + 1) if i not in wired_idx | fixed]
             extra = sorted(i for i in wired_idx if i > count)
             if missing and n.id in touched:
                 add("warning", "W009", n, f"Gate has InputCount={count} but Input{', Input'.join(map(str, missing))} not wired (floating gate input).")
@@ -168,6 +170,7 @@ def validate_page(prj: Project, page: Page) -> list[Issue]:
             add("info", "I004", n, "Event node has no outgoing connection (its value is unused).")
 
     out.extend(_cycles(page))
+    out.extend(_broken_converters(page))
     out.extend(_dead_ends(page))
     out.extend(_true_only_actions(prj, page))
     return out
@@ -175,9 +178,18 @@ def validate_page(prj: Project, page: Page) -> list[Issue]:
 
 # Node types that forward the value unchanged (verified in the decompiled GPA node libraries):
 # Delay/OnOffDelay/SendByChange/Blocker pass the Input value on, they never invent a FALSE.
+# Exception: a Blocker can be set to send its own value when it is activated or deactivated.
 _PASS_THROUGH = ("Delay", "OnOffDelay", "SendByChange", "Blocker")
 # EdgeDetector (LogicModule.Nodes.Control): RisingEdge and FallingEdge both emit `true` only, never `false`.
 _TRUE_ONLY_PORTS = {"RisingEdge", "FallingEdge"}
+
+
+def _sends_own_value(n: Node) -> bool:
+    for when in ("Activation", "Deactivation"):
+        flag, value = n.port("SendOn" + when, True), n.port("ValueOn" + when, True)
+        if flag and (flag.value or "").upper() == "TRUE" and not (value and (value.value or "").upper() == "TRUE"):
+            return True
+    return False
 
 
 def _true_only(page: Page, node_id: str, port: str, seen: set) -> bool | None:
@@ -192,7 +204,7 @@ def _true_only(page: Page, node_id: str, port: str, seen: set) -> bool | None:
         t = s.type.rsplit(".", 1)[-1]
         if t == "EdgeDetector" and c.src_port in _TRUE_ONLY_PORTS:
             continue
-        if t in _PASS_THROUGH:
+        if t in _PASS_THROUGH and not (t == "Blocker" and _sends_own_value(s)):
             key = (s.id, c.src_port)
             if key in seen:
                 continue
@@ -245,11 +257,24 @@ def _cycles(page: Page) -> list[Issue]:
             dfs(n, [])
     return [
         Issue(
-            "warning", "W006", page.name, "",
+            "error", "E006", page.name, "",
             "Feedback loop: " + " -> ".join(page.nodes[i].name or page.nodes[i].type.rsplit(".", 1)[-1] for i in cyc),
         )
         for cyc in found[:5]
     ]
+
+
+def _broken_converters(page: Page) -> list[Issue]:
+    """Converter blocks that hang on nothing: GPA cannot build a graph from such a page."""
+    out = []
+    converters = [n for n in page.nodes.values() if n.is_converter]
+    for n in converters:
+        head = any(x.parent_node == n.parent_node and x.previous_node == n.parent_node and x.port_name == n.port_name
+                   for x in converters)
+        if n.previous_node not in page.nodes or n.parent_node not in page.nodes or not head:
+            out.append(Issue("error", "E008", page.name, _label(n),
+                             "Converter is not attached to an existing node output."))
+    return out
 
 
 def _dead_ends(page: Page) -> list[Issue]:

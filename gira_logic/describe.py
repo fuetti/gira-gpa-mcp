@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from .livepage import mask_value
 from .project import Node, Page, Project
 
 
@@ -49,7 +50,7 @@ def describe_page(prj: Project, page: Page) -> str:
         lines.append(f"  {al[n.id]:>4} {short_type(n)} '{n.name}'" + (" (converter on an output)" if n.is_converter else "") + (f" [{lib}]" if lib and not n.type.startswith("LogicModule.") else "") + _dp_text(prj, n))
         wired_in = {c.dst_port for c in page.connections if c.dst == n.id}
         params = [
-            f"{p.name}={p.value}"
+            f"{p.name}={mask_value(p.name, p.value)}"
             for p in n.inputs
             if not p.datapoint_path and p.value not in (None, "") and p.name not in wired_in
         ]

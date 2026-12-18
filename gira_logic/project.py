@@ -365,7 +365,7 @@ class Project:
         k = key.lower()
         exact = [p for p in self.pages.values() if p.name.lower() == k]
         if exact:
-            return exact[0]
+            return exact[0] if len(exact) == 1 else None  # ambiguous: ask for the id
         part = [p for p in self.pages.values() if k in p.name.lower()]
         return part[0] if len(part) == 1 else None
 

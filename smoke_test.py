@@ -30,9 +30,14 @@ def rpc(method, params=None, notify=False):
     return json.loads(proc.stdout.readline())
 
 
-def call(name, **args):
+failed = []
+
+
+def call(name, expect_error=False, **args):
     r = rpc("tools/call", {"name": name, "arguments": args})
     res = r["result"]
+    if res["isError"] != expect_error:
+        failed.append(f"{name}: {res['content'][0]['text'][:200]}")
     return res["content"][0]["text"], res["isError"]
 
 
@@ -42,7 +47,7 @@ rpc("notifications/initialized", notify=True)
 tools = rpc("tools/list")["result"]["tools"]
 print("tools:", [t["name"] for t in tools])
 
-print(call("list_logic_pages")[0][:200], "(expected: error before load)")
+print(call("list_logic_pages", expect_error=True)[0][:200], "(expected: error before load)")
 print(call("load_project", source=sys.argv[1]))
 txt, _ = call("list_logic_pages")
 print(txt[:700])
@@ -68,8 +73,13 @@ print(call("list_node_libraries")[0][:500])
 print("---- mermaid")
 print(call("page_graph_mermaid", page=page)[0][:400])
 print("---- error case")
-print(call("describe_logic_page", page="gibt-es-nicht"))
+print(call("describe_logic_page", expect_error=True, page="gibt-es-nicht"))
 proc.stdin.close()
 proc.wait(timeout=10)
 err = proc.stderr.read()
 print("stderr:", err[:500] if err else "(empty)")
+
+for line in failed:
+    print('FAIL', line)
+print('ALL PASS' if not failed else 'FAILED')
+sys.exit(1 if failed else 0)

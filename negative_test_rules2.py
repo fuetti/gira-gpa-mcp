@@ -12,6 +12,9 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gira_logic.project import Project  # noqa: E402
 from gira_logic.validate import validate_project  # noqa: E402
+from gira_logic import config  # noqa: E402
+
+config.CONFIG_FILE = __import__("pathlib").Path("no-such-config")  # never use a real login in tests
 
 path = sys.argv[1]
 raw = open(path, "rb").read()

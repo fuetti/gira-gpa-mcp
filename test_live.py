@@ -12,6 +12,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, ".")
 from gira_logic import live  # noqa: E402
+from gira_logic import config  # noqa: E402
+
+config.CONFIG_FILE = __import__("pathlib").Path("no-such-config")  # never use a real login in tests
 
 PASSWORD = "test-pass-not-real"
 SALT, SSALT = "abc123", "sess456"

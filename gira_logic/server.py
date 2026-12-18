@@ -24,6 +24,10 @@ MAX_CHARS = 40000
 
 _state: dict = {"prj": None, "editor": None}
 
+# x1_read: session handling, the log archive (cannot be masked) and the logic page have their own paths
+READ_COMMANDS = sorted(live.ALLOWED_COMMANDS - {"getPasswordSalt", "doAuthenticateSession", "doCloseSession",
+                                                "getLogfile", "getLogicEnginePage"})
+
 TOOLS = [
     {
         "name": "load_project",
@@ -63,7 +67,7 @@ TOOLS = [
             "broken), W=warning (likely dead/mistaken logic), I=info. Codes: E001 dangling connection, E002 unknown "
             "port, E003 missing data point, E004 missing node library, E007 data point node unbound, W001/W002 "
             "IsConnected flag mismatch, W003 write to non-writable data point, W004 input without source/value, "
-            "W005 isolated node, W006 feedback loop in a page, W008 loop across data points/pages, W009 gate "
+            "W005 isolated node, E006 feedback loop in a page, E008 loose converter, W008 loop across data points/pages, W009 gate "
             "input not wired, W010 wired input hidden by InputCount, W011 incompatible port types, W012 port type "
             "vs data point type, W013 dead branch (output unused), W014 node never triggered, W015 disabled data "
             "point, I001-I008 informational."
@@ -200,7 +204,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "enum": sorted(live.ALLOWED_COMMANDS - {"getPasswordSalt", "doAuthenticateSession", "doCloseSession", "getLogfile", "getLogicEnginePage"})},
+                "command": {"type": "string", "enum": READ_COMMANDS},
                 "data": {"type": "object"},
             },
             "required": ["command"],
@@ -257,7 +261,8 @@ def _page(key: str):
     page = p.find_page(key)
     if page is None:
         names = sorted(x.name for x in p.pages.values() if key.lower() in x.name.lower()) or sorted(
-            x.name for x in p.pages.values()
+            f"{x.name} ({x.id})" if sum(y.name == x.name for y in p.pages.values()) > 1 else x.name
+            for x in p.pages.values()
         )
         raise RuntimeError(f"Page '{key}' not found or ambiguous. Candidates: {names[:15]}")
     return page
@@ -522,6 +527,8 @@ def t_x1_logic_watch(a: dict) -> str:
 
 def t_x1_read(a: dict) -> str:
     cmd = a["command"]
+    if cmd not in READ_COMMANDS:
+        raise ValueError(f"Command '{cmd}' is not available here. Use one of {READ_COMMANDS}.")
     w = _x1web()
     try:
         r = w.call(cmd, a.get("data"))
@@ -599,7 +606,11 @@ def main() -> None:
         line = line.strip()
         if line:
             try:
-                handle(json.loads(line))
+                msg = json.loads(line)
+                if isinstance(msg, dict):
+                    handle(msg)
+                else:
+                    _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}})
             except json.JSONDecodeError:
                 _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
 

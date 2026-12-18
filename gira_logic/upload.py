@@ -703,7 +703,7 @@ def send_import(url: str, payload: bytes, user: str, password: str, confirmation
         raise UploadError("no certificate fingerprint for this host (cert_sha256 / X1_CERT_SHA256); "
                           "run 'python x1_logic.py --setup'")
     send_opener = opener(pin)
-    token = base64.b64encode(f"{user}:{password}".encode("ascii")).decode()
+    token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode()
     request = urllib.request.Request(url, data=payload, method="POST", headers={
         "Authorization": "Basic " + token, "Content-Type": "application/octet-stream"})
     try:

@@ -6,7 +6,10 @@ group address 'main/middle/sub'.
 Direction semantics (inferred from the GPA field names, to be confirmed against live bus traffic):
   * DatapointAction  -> the X1 SENDS to the data point's write group address.
   * DatapointEvent   -> the logic is TRIGGERED by telegrams on the read group address and the listener addresses
-                        (and by internal writes to the same data point from other pages).
+                        (and by internal writes to the same data point from other pages). The write address is
+                        counted too, so that no possible trigger is missed; not verified on the bus.
+
+Pages that do not run (unassigned or deactivated) are left out.
 """
 from __future__ import annotations
 
@@ -41,6 +44,8 @@ def _kind(n: Node) -> str | None:
 def ga_usages(prj: Project) -> list[Usage]:
     out: list[Usage] = []
     for page in prj.pages.values():
+        if not page.active:
+            continue
         for n in page.nodes.values():
             kind = _kind(n)
             port = n.datapoint
@@ -60,15 +65,16 @@ def _ga_key(ga: str) -> tuple:
     return tuple(int(x) for x in ga.split("/"))
 
 
-def _relevant(u: Usage) -> bool:
-    """Only the field that matters for the node's role: Actions send on 'write', Events listen on read/listener."""
-    return (u.kind == "Action" and u.field == "write") or (u.kind == "Event" and u.field in ("read", "listener", "write"))
+def _matches(ga: str, prefix: str) -> bool:
+    """Compare whole address levels: '1' is main group 1, not 10 to 14."""
+    parts = [x for x in prefix.split("/") if x]
+    return ga.split("/")[:len(parts)] == parts
 
 
 def ga_table(prj: Project, prefix: str = "") -> list[dict]:
     rows: dict[str, dict] = {}
     for u in ga_usages(prj):
-        if prefix and not u.ga.startswith(prefix):
+        if prefix and not _matches(u.ga, prefix):
             continue
         r = rows.setdefault(u.ga, {"ga": u.ga, "datapoints": set(), "dpt": set(), "sends": [], "triggers": []})
         r["datapoints"].add(u.datapoint)

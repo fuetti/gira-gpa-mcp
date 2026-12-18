@@ -14,7 +14,7 @@ import io
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import values as port_values
@@ -30,8 +30,14 @@ class EditError(ValueError):
     pass
 
 
+_last = datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f0Z")
+    """Strictly increasing: the upload needs to know the order in which connections were created."""
+    global _last
+    _last = max(datetime.now(timezone.utc), _last + timedelta(microseconds=1))
+    return _last.strftime("%Y-%m-%dT%H:%M:%S.%f0Z")
 
 
 def _dump(el: ET.Element) -> bytes:

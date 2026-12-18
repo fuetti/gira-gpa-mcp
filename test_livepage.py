@@ -5,6 +5,9 @@ from types import SimpleNamespace as NS
 sys.path.insert(0, ".")
 from gira_logic import live, livepage, server  # noqa: E402
 from gira_logic.project import effective_connections  # noqa: E402
+from gira_logic import config  # noqa: E402
+
+config.CONFIG_FILE = __import__("pathlib").Path("no-such-config")  # never use a real login in tests
 
 
 def table(side, rows):

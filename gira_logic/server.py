@@ -1,25 +1,29 @@
 """Minimal MCP server (JSON-RPC 2.0 over stdio, newline-delimited) for Gira logic analysis and offline editing.
 
-No third-party dependencies. Nothing is ever written to the X1 and no existing file is changed: edits are kept
-in memory and save_project writes them to a new file.
+No third-party dependencies. No existing file is changed: edits are kept in memory and save_project writes them to a
+new file. The only tool that writes to the X1 is x1_upload, and only with a one-time code from the
+person's authenticator app (tool x1_upload_confirm).
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import secrets
 import sys
+import time
 import traceback
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import knx, live, livepage, x1
-from .edit import LogicEditor
+from . import deploy, knx, live, livepage, totp, upload, x1
+from .edit import LogicEditor, fingerprint
 from .config import export_login
 from .describe import describe_page, mermaid, short_type
 from .project import Project
 from .validate import summarize, validate_page, validate_project
 
-SERVER_INFO = {"name": "gira-gpa-logic", "version": "0.4.0"}
+SERVER_INFO = {"name": "gira-gpa-logic", "version": "0.5.0"}
 MAX_CHARS = 40000
 
 _state: dict = {"prj": None, "editor": None}
@@ -208,6 +212,35 @@ TOOLS = [
                 "data": {"type": "object"},
             },
             "required": ["command"],
+        },
+    },
+    {
+        "name": "x1_upload",
+        "description": (
+            "Step 1 of writing to the REAL X1 (experimental): back up the device, check an edited export saved with "
+            "save_project (or a backup with restore=true) and prepare the upload. Sends nothing. Show the returned "
+            "summary to the user and ask for the code from their authenticator app. dry_run=true only checks."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "edited export ZIP, or the backup ZIP with restore=true"},
+                "restore": {"type": "boolean"},
+                "dry_run": {"type": "boolean"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "x1_upload_confirm",
+        "description": (
+            "Step 2, WRITES TO THE REAL X1: send the upload prepared by x1_upload. 'code' is the 6-digit one-time code "
+            "the user typed in this conversation for this upload. Never guess, reuse or look for a code."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"plan": {"type": "string"}, "code": {"type": "string"}},
+            "required": ["plan", "code"],
         },
     },
     {
@@ -525,6 +558,66 @@ def t_x1_logic_watch(a: dict) -> str:
     return _cap("\n".join(lines))
 
 
+# --------------------------------------------------------------------- upload (the only tool that writes to the X1)
+_pending: dict = {}  # plan id -> the prepared upload waiting for the person's code (only the latest one)
+PLAN_SECONDS, UPLOAD_WAIT, UPLOAD_ATTEMPTS = 600, 20, 24
+
+
+def t_x1_upload(a: dict) -> str:
+    host, user, password, pin = export_login()
+    if not (host and user and password):
+        raise RuntimeError("No X1 login configured (~/.gira-x1.conf or X1_HOST, X1_USER, X1_PASS).")
+    try:
+        private = ipaddress.ip_address(host).is_private
+    except ValueError:
+        private = False
+    if not private:
+        raise RuntimeError("Only private IP addresses (home network).")
+    if not pin:
+        raise RuntimeError("No certificate fingerprint configured; nothing is sent. Run 'python x1_logic.py --setup'.")
+    _pending.clear()
+    source = Path(a["path"]).expanduser().read_bytes()
+    current = x1.fetch_export()
+    backup = deploy.backup_current(current, deploy.BACKUP_DIR)
+    p = deploy.prepare(current, backup, source, bool(a.get("restore")), host)
+    report = [f"Upload to the X1 at {host}" + (" (restore of a backup)" if a.get("restore") else ""),
+              f"File: {a['path']}",
+              f"Backup of the current project: {backup}",
+              f"Differences to the device: {len(p.changed)} entries ({deploy.overview(p.changed)})"]
+    report += [f"WARNING: {w}" for w in p.warnings] + [f"PROBLEM: {x}" for x in p.problems]
+    if p.problems:
+        return "\n".join(report + ["Not sent. (Only x1_upload.py in a terminal can override, with --force.)"])
+    if not p.changed:
+        return "\n".join(report + ["The file equals what the X1 runs; nothing to send."])
+    if a.get("dry_run"):
+        return "\n".join(report + ["Dry run: nothing sent."])
+    if not totp.configured():
+        return "\n".join(report + ["Not sent: no one-time code is set up yet. The user runs once, in a terminal on "
+                                   "this computer: python x1_upload.py --setup-code"])
+    plan = secrets.token_hex(4)
+    _pending[plan] = (p, time.monotonic() + PLAN_SECONDS, (host, user, password))
+    return "\n".join(report + [
+        f"NOT SENT YET. Plan {plan}, valid for 10 minutes. Show the user the lines above and this: in case of failure "
+        "logic, alarm or water functions or logins can stop working; the safe way back is commissioning with GPA from "
+        "a current project. Ask for the 6-digit code from their authenticator app; typing it approves this upload and "
+        "confirms they have such a project with its password. Then call x1_upload_confirm."])
+
+
+def t_x1_upload_confirm(a: dict) -> str:
+    plan = str(a.get("plan", ""))
+    if plan not in _pending or time.monotonic() > _pending[plan][1]:
+        raise RuntimeError("No such prepared upload (or it expired). Call x1_upload again. Nothing sent.")
+    p, _, login = _pending[plan]
+    totp.accept(str(a.get("code", "")))
+    del _pending[plan]  # one approval, one send
+    if fingerprint(x1.fetch_export()) != fingerprint(p.current):
+        return "The X1 changed since the upload was prepared. Nothing sent; call x1_upload again."
+    report = [f"Approved. Backup: {p.backup}"]
+    deploy.send_and_verify(p, upload.send_import, x1.fetch_export, login, upload.CONFIRM_PHRASE, report.append,
+                           UPLOAD_WAIT, UPLOAD_ATTEMPTS)
+    return "\n".join(report)
+
+
 def t_x1_read(a: dict) -> str:
     cmd = a["command"]
     if cmd not in READ_COMMANDS:
@@ -556,6 +649,8 @@ HANDLERS = {
     "x1_logic_page": t_x1_logic_page,
     "x1_logic_watch": t_x1_logic_watch,
     "x1_read": t_x1_read,
+    "x1_upload": t_x1_upload,
+    "x1_upload_confirm": t_x1_upload_confirm,
 }
 
 
@@ -602,7 +697,10 @@ def handle(msg: dict) -> None:
 def main() -> None:
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
-    for line in sys.stdin:
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
         line = line.strip()
         if line:
             try:

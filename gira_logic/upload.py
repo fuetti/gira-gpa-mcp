@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 from . import values as port_values
 from .config import export_login, opener
-from .edit import new_datapoint
+from .edit import new_datapoint, zip_entry
 
 # send_import refuses without exactly this text; x1_upload.py makes the user type it.
 CONFIRM_PHRASE = "HOCHLADEN"
@@ -168,6 +168,13 @@ def _sorted_by_created(items: list[tuple[str, ET.Element]], what: str) -> list[t
     return [(name, el) for _, name, el in keyed]
 
 
+class _Stream:
+    """A write-only view: without seek/tell, zipfile writes the sizes behind the data."""
+
+    def __init__(self, target: io.BytesIO):
+        self.write, self.flush = target.write, target.flush
+
+
 class Archive:
     """Ordered in-memory copy of an export ZIP. Entries are kept as bytes and are only parsed where needed."""
 
@@ -187,14 +194,14 @@ class Archive:
         self.project = "projects/" + roots.pop()
         self._logic_app = None
 
-    def to_bytes(self) -> bytes:
+    def to_bytes(self, like: dict[str, zipfile.ZipInfo] | None = None) -> bytes:
+        """``like``: entry headers to copy, those of the device's export when building an upload. Written as a
+        stream (data descriptors), as the X1 writes its export."""
+        like = like or self.infos
         buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        with zipfile.ZipFile(_Stream(buf), "w", compression=zipfile.ZIP_DEFLATED) as z:
             for name, data in self.entries.items():
-                old = self.infos.get(name)
-                info = zipfile.ZipInfo(name, date_time=old.date_time if old else (2026, 1, 1, 0, 0, 0))
-                info.compress_type = zipfile.ZIP_DEFLATED
-                z.writestr(info, data)
+                z.writestr(zip_entry(name, like), data)
         return buf.getvalue()
 
     # -- logic application layout
@@ -661,7 +668,7 @@ def build_upload_plan(edited_export: bytes, original_export: bytes, host: str = 
     # Only from the untouched export: in the edited one a node may already point to another data point than its graph.
     dps.learn_from(base)
     reports = regenerate(arc, dps)
-    payload = arc.to_bytes()
+    payload = arc.to_bytes(like=base.infos)
     changed = sorted(n for n in set(base.entries) | set(arc.entries) if base.entries.get(n) != arc.entries.get(n))
     warnings = []
     logic_prefix = base.logic_layout()["logic"] + "/"

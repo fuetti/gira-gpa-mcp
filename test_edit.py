@@ -1,9 +1,11 @@
 """Edit a COPY in memory, save to a temp file, reload and verify.  Usage: python test_edit.py <project.gpa|export.zip>"""
+import io
 import sys
 import tempfile
 import zipfile
 from pathlib import Path
 
+from gira_logic import upload
 from gira_logic.edit import EditError, LogicEditor
 from gira_logic.project import Project
 from gira_logic.validate import summarize, validate_page, validate_project
@@ -71,6 +73,31 @@ with tempfile.TemporaryDirectory() as tmp:
         check(False, "no overwrite")
     except EditError:
         check(True, "existing file is not overwritten")
+
+# the upload must keep the entry headers of the device's export: mode, owner fields, data descriptors
+def headers(b):
+    with zipfile.ZipFile(io.BytesIO(b)) as z:
+        return {i.filename: (i.create_system, i.create_version, i.extract_version, i.external_attr, i.internal_attr,
+                             i.extra if i.filename in original else i.extra[:0], i.flag_bits, i.compress_type)
+                for i in z.infolist() if not i.is_dir()}
+
+
+with zipfile.ZipFile(sys.argv[1]) as z:
+    original = {i.filename for i in z.infolist()}
+want = headers(data)
+ed = LogicEditor(data, sys.argv[1])
+ed.apply([{"op": "create_page", "name": "MCP header test", "ref": "p"}, {"op": "assign_page", "page": "p"},
+          {"op": "add_node", "page": "p", "type": "OrGate"}])
+saved = ed.to_bytes()
+# only an X1 export has these Unix headers to compare with; a project saved by GPA is not an upload source
+if {v[0] for v in want.values()} == {3}:
+    got = headers(upload.build_upload_plan(saved, data).payload)
+    check(all(got[n] == want[n] for n in want if n in got), "upload: headers of existing entries are the device's")
+    fresh = [got[n] for n in got if n not in want]
+    modes = {v[3] for v in want.values()}
+    check(fresh and all(v[0] == 3 and v[3] in modes for v in fresh), f"upload: {len(fresh)} new entries look alike")
+    added = [v for n, v in headers(saved).items() if n not in want]
+    check(added and all(v[3] in modes for v in added), "saved file: new entries have the same permissions")
 
 print("ALL PASS" if ok else "FAILED")
 sys.exit(0 if ok else 1)

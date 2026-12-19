@@ -173,6 +173,23 @@ def base_fingerprint(data: bytes) -> str | None:
     return comment[len(_BASE_MARK):].decode("ascii") if comment.startswith(_BASE_MARK) else None
 
 
+def zip_entry(name: str, existing: dict[str, zipfile.ZipInfo]) -> zipfile.ZipInfo:
+    """Header for an archive entry that looks like the ones around it. The X1 writes Unix entries (mode 0644, owner
+    fields); Python's defaults (mode 0600, no owner) must not replace them. A new name copies an entry of its kind."""
+    like = existing.get(name)
+    suffix = "." + name.rsplit(".", 1)[-1]
+    if like is None:
+        like = next((i for n, i in existing.items() if n.endswith(suffix) and not n.endswith("/")),
+                    next(iter(existing.values()), None))
+    if like is None:
+        return zipfile.ZipInfo(name, datetime.now().timetuple()[:6])
+    info = zipfile.ZipInfo(name, like.date_time if name in existing else datetime.now().timetuple()[:6])
+    for attr in ("create_system", "create_version", "extract_version", "external_attr", "internal_attr", "extra"):
+        setattr(info, attr, getattr(like, attr))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    return info
+
+
 class LogicEditor:
     def __init__(self, data: bytes, source: str = ""):
         self.data = data
@@ -838,11 +855,10 @@ class LogicEditor:
                         dst.writestr(info, new)
                 else:
                     dst.writestr(info, src.read(info))
+            infos = {i.filename: i for i in src.infolist()}
             for name, new in self.changes.items():
                 if new is not None and name not in existing:
-                    info = zipfile.ZipInfo(name, datetime.now().timetuple()[:6])
-                    info.compress_type = zipfile.ZIP_DEFLATED
-                    dst.writestr(info, new)
+                    dst.writestr(zip_entry(name, infos), new)
         return buf.getvalue()
 
     def save(self, path: str) -> Path:

@@ -1,7 +1,7 @@
 """Edit logic pages of a project in memory and write the result to a NEW file.
 
 Only logic pages, nodes and connections are touched, and KNX data points can be added for group addresses the
-project already knows; every other archive entry is carried over unchanged.
+project already knows or, with a given type, for new ones; every other archive entry is carried over unchanged.
 Nothing here talks to the X1.
 
 New nodes are cloned from an existing node of the same type in the same project, so port definitions and
@@ -92,9 +92,17 @@ def _xml_safe(text: str) -> bool:
     return not re.search("[^\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]", text)
 
 
+def _uses(dp: ET.Element, value: str) -> bool:
+    """Is the group address the send, status or a listening address of this data point?"""
+    box = dp.find(NS + "ListenerGroupAddresses")
+    return (value in (_get(dp, "ReadGroupAddress"), _get(dp, "WriteGroupAddress"))
+            or any((c.text or "").strip() == value for c in (box if box is not None else [])))
+
+
 def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -> str | None:
     """For the upload: a description if entry ``name`` is a NEW KNX data point as add_datapoint builds it, for a group
-    address the device's project (``base``) lists and no other data point uses. None for everything else."""
+    address no other data point uses. An address the device's project (``base``) lists must match its type there;
+    one it does not list is described as new. None for everything else."""
     m = re.fullmatch(r"(.*/channels/\$[^/]+)/knxdatapoints/\$([0-9a-f-]{36})\.xml", name)
     if not m or name in base or name not in edited or m.group(1) + ".xml" not in base:
         return None
@@ -109,7 +117,7 @@ def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -
             return None
         infos = [e for e in (ET.fromstring(d) for n, d in base.items() if _GA_INFO_RE.search(n))
                  if _get(e, "GAValue") == value]
-        if len(infos) != 1 or not dpt or _dpt_of(_get(infos[0], "TypeUrn")) != dpt:
+        if not dpt or len(infos) > 1 or (infos and _dpt_of(_get(infos[0], "TypeUrn")) != dpt):
             return None
         for tag in ("ListenerGroupAddresses", "InvalidateGroupAddress1", "InvalidateGroupAddress2",
                     "DisplayGroupAddress"):
@@ -122,7 +130,7 @@ def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -
             if other == name or not _KNX_DP_RE.search(other):
                 continue
             o = ET.fromstring(data)
-            if (value in (_get(o, "ReadGroupAddress"), _get(o, "WriteGroupAddress"))
+            if (_uses(o, value)
                     or _get(o, "EntityName").lower() == label.lower()
                     or _get(o, "LogicalName").lower() == logical.lower()):
                 return None
@@ -132,7 +140,8 @@ def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -
             return None
     except (ET.ParseError, UnicodeError):
         return None
-    return f"'{label}' (GA {ga_to_text(value)}, {dpt})"
+    note = "" if infos else ", NEW group address that is not in the project's list"
+    return f"'{label}' (GA {ga_to_text(value)}, {dpt}{note})"
 
 
 def _params(node: ET.Element, side: str) -> list[ET.Element]:
@@ -281,8 +290,9 @@ class LogicEditor:
         return found[0][:-4]
 
     def _op_add_datapoint(self, op: dict) -> str:
-        """A KNX data point for a group address the project already knows. Built the way GPA creates data points
-        from the group address list; the type specific fields come from a data point of the same type."""
+        """A KNX data point for a group address. Built the way GPA creates data points from the group address list;
+        the type comes from that list, or from 'dpt' for an address that is not in it. The type specific fields are
+        copied from a data point of the same type."""
         name = str(op.get("name") or "").strip()
         if not name:
             raise EditError("'name' is required")
@@ -298,22 +308,30 @@ class LogicEditor:
 
         infos = [e for e in (self._xml(n) for n in sorted(self._names) if _GA_INFO_RE.search(n))
                  if _get(e, "GAValue") == str(value)]
-        if not infos:
-            raise EditError(f"group address {ga} is not in the project's group address list; import it from ETS into "
-                            "the project with GPA first")
+        wanted = str(op.get("dpt") or "").strip()
+        if wanted and not re.fullmatch(r"[0-9]+\.[0-9]{3}", wanted):
+            raise EditError(f"'dpt' must be a KNX data point type like '1.001', got {wanted!r}")
+        if not infos and not wanted:
+            raise EditError(f"group address {ga} is not in the project's group address list. Check it; if it is meant "
+                            "to be a new address, give its type as 'dpt' (like '1.001')")
         if len(infos) > 1:
             raise EditError(f"group address {ga} is listed {len(infos)} times in the project's group address list")
-        type_urn = _get(infos[0], "TypeUrn")
-        dpt = _dpt_of(type_urn)
-        if not dpt:
-            raise EditError(f"group address {ga} has no data point sub type (found '{type_urn or 'nothing'}'); "
-                            "set it in ETS and import again")
+        if infos:
+            type_urn = _get(infos[0], "TypeUrn")
+            dpt = _dpt_of(type_urn)
+            if not dpt:
+                raise EditError(f"group address {ga} has no data point sub type (found '{type_urn or 'nothing'}'); "
+                                "set it in ETS and import again")
+            if wanted and wanted != dpt:
+                raise EditError(f"group address {ga} is listed as type {dpt}, not {wanted}")
+        else:
+            dpt = wanted
 
         logical = _logical_name(name)
         existing = [(n, self._xml(n)) for n in sorted(self._names) if _KNX_DP_RE.search(n)]
         for _, e in existing:
             other = _get(e, "EntityName")
-            if str(value) in (_get(e, "ReadGroupAddress"), _get(e, "WriteGroupAddress")):
+            if _uses(e, str(value)):
                 raise EditError(f"group address {ga} already has the data point '{other}'")
             if other.lower() == name.lower():
                 raise EditError(f"a data point named '{other}' already exists")
@@ -363,7 +381,9 @@ class LogicEditor:
         self._prj._names.add(path)
         if op.get("ref"):
             self._dp_refs[op["ref"]] = "/" + path[len(f"projects/${self._prj.project_id}/"):-4]
-        return f"created data point '{name}' ({dpt}, GA {ga}) id={uid}"
+        note = "" if infos else (" NOTE: new group address, not in the project's list; no KNX device reacts to it "
+                                 "until it is linked in ETS, and whether ETS already uses it cannot be checked here")
+        return f"created data point '{name}' ({dpt}, GA {ga}) id={uid}{note}"
 
     # -------------------------------------------------------------------- pages
     def _new_page(self, op: dict, template_id: str) -> tuple[str, str, str]:

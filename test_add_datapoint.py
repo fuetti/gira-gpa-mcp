@@ -217,7 +217,30 @@ def rejected(ops, label, editor=None):
 
 
 unknown = next(f"31/7/{i}" for i in range(255, 0, -1) if str((31 << 11) | (7 << 8) | i) not in info_by_ga)
-rejected([{"op": "add_datapoint", "name": "x", "ga": unknown}], "unknown group address")
+rejected([{"op": "add_datapoint", "name": "x", "ga": unknown}], "unknown group address without dpt")
+for bad in ("1", "1.1", "DPST-1-1", "99.999"):
+    rejected([{"op": "add_datapoint", "name": "x", "ga": unknown, "dpt": bad}], f"new address with dpt {bad!r}")
+rejected([{"op": "add_datapoint", "name": "x", "ga": ga, "dpt": "9.001"}], "dpt that contradicts the address list")
+
+# a new group address with a given type
+fresh = LogicEditor(data, str(source))
+note = fresh.apply([{"op": "add_datapoint", "name": "MCP new address", "ga": unknown, "dpt": "1.001", "ref": "n"},
+                    {"op": "create_page", "name": "MCP New GA", "ref": "p"},
+                    {"op": "add_node", "page": "p", "type": "DatapointEvent", "datapoint": "n"},
+                    {"op": "assign_page", "page": "p"}])[0]
+made = fresh.project().search_datapoints("MCP new address")
+check("new group address" in note and len(made) == 1 and made[0].write_ga == unknown == made[0].read_ga,
+      "new group address created and flagged in the answer")
+with tempfile.TemporaryDirectory() as tmp:
+    out = fresh.save(str(Path(tmp, "new_ga.gpa"))).read_bytes()
+    plan = upload.build_upload_plan(out, data)
+    check(not plan.outside_logic and any("NEW group address" in w and unknown in w for w in plan.warnings),
+          "it may be uploaded and is named as new address before approval")
+    entries = upload.Archive(out).entries
+    infos_after = [n for n in entries if "/knxgroupaddressinformations/$" in n]
+    original = upload.Archive(data).entries
+    check(all(entries[n] == original.get(n) for n in infos_after), "address list is not changed")
+rejected([{"op": "add_datapoint", "name": "y", "ga": unknown, "dpt": "1.001"}], "new address used twice", fresh)
 rejected([{"op": "add_datapoint", "name": "   ", "ga": ga}], "empty name")
 for bad in ("1/2", "32/0/1", "1/8/1", "1/1/256", "0/0/0", 2563, None):
     rejected([{"op": "add_datapoint", "name": "x", "ga": bad}], f"bad ga {bad!r}")

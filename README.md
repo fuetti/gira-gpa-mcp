@@ -1,4 +1,4 @@
-﻿# gira-gpa-mcp — logic analysis, editing and live checks for Gira X1 / GPA projects
+# gira-gpa-mcp — logic analysis, editing and live checks for Gira X1 / GPA projects
 
 > **Inoffizielles Projekt, Nutzung auf eigenes Risiko.** Dieses Projekt steht in keiner Verbindung zu Gira und wird von Gira weder unterstützt noch geprüft. "Gira", "Gira X1" und "Gira Project Assistant" sind Marken ihrer Inhaber. Dateiformat und Schnittstellen wurden durch Analyse ermittelt, sind nicht offiziell dokumentiert und können sich mit jedem Update ändern. Die Prüfergebnisse können falsch oder unvollständig sein und ersetzen keine Prüfung durch eine Elektrofachkraft. **Der experimentelle Upload schreibt direkt auf deine Anlage.** Er kann Logik, Alarm-, Wasser- oder Heizfunktionen und Anmeldungen außer Betrieb setzen. Benutze ihn nur mit einem aktuellen GPA-Projekt als Rückweg. Es wird keine Gewähr übernommen.
 
@@ -58,9 +58,12 @@ Server) were tried.
 Workflow: `load_project` with your **current** `.gpa` (saved from GPA), `edit_logic`, `save_project`, then open the new
 file in GPA, review and commission it there. Commissioning an outdated file replaces newer logic on the X1.
 
-* `add_datapoint{name, ga, ref?}` creates a KNX data point for a group address that is already in the project's
-  group address list (imported from ETS with GPA) and has a sub type (`DPST-1-1`). Read, write and event are on,
-  as GPA sets them; the type settings are copied from a data point of the same type, so the first data point of a
+* `add_datapoint{name, ga, ref?, dpt?}` creates a KNX data point. A group address in the project's group address
+  list (imported from ETS with GPA) needs a sub type there (`DPST-1-1`). A **new** address that is not in the list
+  needs `dpt` (like `1.001`), as when typing it into GPA by hand: no KNX device reacts to it until it is linked in
+  ETS, and a clash with an address only ETS knows cannot be detected. The list itself is not changed.
+  Read, write and event are on, as GPA sets them; the type settings are copied from a data point of the same type,
+  so the first data point of a
   type has to be created in GPA. A group address, name or logical name that is already used is refused. GPA opened
   a file with one such binary data point and showed it and the node bound to it correctly; commissioning it and the
   direct upload to an X1 are **not tested**. GPA limits the number of data points by device and licence; this

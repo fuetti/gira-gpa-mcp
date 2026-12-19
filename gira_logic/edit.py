@@ -484,6 +484,10 @@ class LogicEditor:
         chosen = sorted(candidates, key=lambda n: (n.id not in self._node_files(), n.id))[0]
         return self._xml(self._node_files()[chosen.id]), note
 
+    def _datapoint_name(self, path: str | None) -> str:
+        dp = self._prj.datapoint(path) if path else None
+        return dp.name if dp else ""
+
     def _datapoint_path(self, key: str) -> str:
         key = self._dp_refs.get(key, key)
         if key.startswith("/"):
@@ -560,7 +564,9 @@ class LogicEditor:
         elif dp_path is not None:
             raise EditError("this node type takes no data point")
         nid = str(uuid.uuid4())
-        for tag, value in (("EntityId", nid), ("NodeName", str(op.get("name", ""))), ("Created", _now()),
+        # like GPA, a node bound to a data point carries its name unless the caller says otherwise
+        label = str(op["name"]) if "name" in op else self._datapoint_name(dp_path)
+        for tag, value in (("EntityId", nid), ("NodeName", label), ("Created", _now()),
                            ("Author", ""), ("IsConverter", "False"), ("PortName", ""), ("PreviousNode", ""),
                            ("NextNode", ""), ("ParentNode", "")):
             _set(el, tag, value)
@@ -583,7 +589,7 @@ class LogicEditor:
         fixed = ", ".join(f"{p.get('Name')}={p.get('Value')}" for p in _params(el, "Inputs")
                           if p.get("Type") != "datapoint" and p.get("Value") is not None
                           and p.get("IsInput") != "True")
-        return (f"added {_get(el, 'Type').rsplit('.', 1)[-1]} '{op.get('name', '')}' id={nid[:8]}"
+        return (f"added {_get(el, 'Type').rsplit('.', 1)[-1]} '{label}' id={nid[:8]}"
                 + (f" parameters: {fixed}" if fixed else "") + note)
 
     def _op_set_node(self, op: dict) -> str:
@@ -597,7 +603,10 @@ class LogicEditor:
             dp_param = next((p for p in _params(el, "Inputs") if p.get("Type") == "datapoint"), None)
             if dp_param is None:
                 raise EditError("this node type takes no data point")
+            old = self._datapoint_name(dp_param.get("EntityId"))
             dp_param.set("EntityId", self._datapoint_path(op["datapoint"]))
+            if "name" not in op and _get(el, "NodeName") in ("", old):
+                _set(el, "NodeName", self._datapoint_name(dp_param.get("EntityId")))
         if op.get("values"):
             removed = {p.get("Name") for p in _params(el, "Inputs")}
             self._set_values(el, op["values"])

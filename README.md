@@ -61,9 +61,11 @@ file in GPA, review and commission it there. Commissioning an outdated file repl
 * `add_datapoint{name, ga, ref?}` creates a KNX data point for a group address that is already in the project's
   group address list (imported from ETS with GPA) and has a sub type (`DPST-1-1`). Read, write and event are on,
   as GPA sets them; the type settings are copied from a data point of the same type, so the first data point of a
-  type has to be created in GPA. A group address, name or logical name that is already used is refused. Whether
-  GPA or the X1 accepts a data point created this way is **not tested**. GPA limits the number of data points by
-  device and licence; this operation does not check that limit.
+  type has to be created in GPA. A group address, name or logical name that is already used is refused. GPA opened
+  a file with one such binary data point and showed it and the node bound to it correctly; commissioning it and the
+  direct upload to an X1 are **not tested**. GPA limits the number of data points by device and licence; this
+  operation does not check that limit.
+* A node added with a data point is named like the data point unless you give a `name`, as is usual in GPA projects.
 * The direct upload sends such new data points along with the logic and names each of them before you approve.
   Changes to existing data points or anything else outside the logic are still refused.
 * Converter blocks on an output (inverter, send-by-change, type converter) are read and shown, but can only be

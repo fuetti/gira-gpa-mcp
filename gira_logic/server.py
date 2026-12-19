@@ -258,7 +258,8 @@ TOOLS = [
             "(e.g. InputCount on gates). 'datapoint' is a unique name, a path from find_datapoints or the ref of an "
             "add_datapoint. add_datapoint creates a KNX data point for a group address ('1/2/3') that the project's "
             "group address list already has with a sub type; it takes its type settings from a data point of the same "
-            "type. The ref of an add_datapoint is valid within the same call only."
+            "type. The ref of an add_datapoint is valid within the same call only. A node bound to a data point gets "
+            "the data point's name unless 'name' is given."
         ),
         "inputSchema": {
             "type": "object",

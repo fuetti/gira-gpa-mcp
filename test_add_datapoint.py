@@ -131,6 +131,10 @@ def bind(editor, page, key, datapoint):
     return ops
 
 
+def text_of(n):
+    return text(ET.fromstring(raw_dps[n]), "EntityName")
+
+
 def findings(project, page_name):
     return [i.code for i in validate_page(project, project.find_page(page_name)) if i.code in ("E003", "W012", "W016")]
 
@@ -146,6 +150,19 @@ prj = ed.project()
 page = prj.find_page("MCP DP Test")
 bound = [n.datapoint.datapoint_path for n in page.nodes.values() if n.datapoint]
 check(len(bound) == 2 and len(set(bound)) == 1 and prj.datapoint(bound[0]).name == name, "both nodes use it")
+check({n.name for n in page.nodes.values()} == {name}, "both nodes are named like the data point")
+other = text(taken_dp := next(e for e in dps if text(e, "EntityName") != name), "EntityName")
+named = LogicEditor(data, str(source))
+named.apply([{"op": "add_datapoint", "name": name, "ga": ga, "ref": "dp"},
+             {"op": "create_page", "name": "MCP Names", "ref": "p"},
+             {"op": "add_node", "page": "p", "type": "DatapointEvent", "datapoint": "dp", "ref": "auto"},
+             {"op": "add_node", "page": "p", "type": "DatapointEvent", "datapoint": "dp", "ref": "own", "name": "Mine"},
+             {"op": "add_node", "page": "p", "type": "DatapointEvent", "datapoint": "dp", "ref": "none", "name": ""},
+             {"op": "set_node", "page": "p", "node": "auto", "datapoint": "/" + str(
+                 next(iter(n for n in raw_dps if text_of(n) == other))).split("/", 2)[2][:-4]},
+             {"op": "set_node", "page": "p", "node": "own", "datapoint": "dp"}])
+got = sorted(n.name for n in named.project().find_page("MCP Names").nodes.values())
+check(got == sorted([other, "Mine", ""]), "name follows a new data point, a chosen or empty name is kept")
 check(page.state == "active" and not findings(prj, "MCP DP Test"), f"no E003/W012/W016 {findings(prj, 'MCP DP Test')}")
 errors = sum(i.severity == "error" for i in validate_project(prj))
 check(errors == sum(i.severity == "error" for i in validate_project(before)), "no new errors project-wide")

@@ -250,11 +250,15 @@ TOOLS = [
             "All operations apply or none. Ops: create_page{name,ref} | copy_page{page,name,ref} | rename_page{page,name} "
             "| delete_page{page} | assign_page{page,assigned} | add_node{page,type,name,ref,datapoint,values,x,y} | "
             "set_node{page,node,name,datapoint,values,x,y} | delete_node{page,node} | "
-            "connect{page,from,from_port,to,to_port} | disconnect{same}. 'page' is a name, id or ref; 'node'/'from'/'to' "
+            "connect{page,from,from_port,to,to_port} | disconnect{same} | add_datapoint{name,ga,ref?}. "
+            "'page' is a name, id or ref; 'node'/'from'/'to' "
             "an alias from describe_logic_page (valid at the start of the call), a ref or a node id. New pages are "
             "parked (not running) until assigned. 'type' must already occur in the project (see list_node_types); "
             "new nodes are cloned from such a node, so set every parameter you care about in 'values' "
-            "(e.g. InputCount on gates). 'datapoint' is a unique name or a path from find_datapoints."
+            "(e.g. InputCount on gates). 'datapoint' is a unique name, a path from find_datapoints or the ref of an "
+            "add_datapoint. add_datapoint creates a KNX data point for a group address ('1/2/3') that the project's "
+            "group address list already has with a sub type; it takes its type settings from a data point of the same "
+            "type. The ref of an add_datapoint is valid within the same call only."
         ),
         "inputSchema": {
             "type": "object",

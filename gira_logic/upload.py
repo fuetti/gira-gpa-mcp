@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 
 from . import values as port_values
 from .config import export_login, opener
+from .edit import new_datapoint
 
 # send_import refuses without exactly this text; x1_upload.py makes the user type it.
 CONFIRM_PHRASE = "HOCHLADEN"
@@ -667,6 +668,10 @@ def build_upload_plan(edited_export: bytes, original_export: bytes, host: str = 
     outside = [n for n in changed if not n.startswith(logic_prefix)
                and not n.startswith(base.logic_layout()["app"] + "/files/")
                and not n.startswith(base.logic_layout()["app"] + "/roots/")]
+    # new KNX data points for known group addresses may go along; each one is named to the person who approves
+    added = {n: d for n in outside if (d := new_datapoint(base.entries, arc.entries, n))}
+    warnings += [f"new KNX data point {d}" for d in added.values()]
+    outside = [n for n in outside if n not in added]
     if outside:
         warnings.append(f"{len(outside)} changed entries lie outside the logic pages and runtime files; "
                         "they would be uploaded too (review them)")

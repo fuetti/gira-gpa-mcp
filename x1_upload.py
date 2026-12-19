@@ -6,7 +6,7 @@
     python x1_upload.py --restore backup.zip   send a saved backup back to the X1
     python x1_upload.py --setup-code    once: set up the one-time code that approves uploads through MCP
 
-The upload is refused if the file was not edited from what the X1 runs now, changes more than logic, or belongs to
+The upload is refused if the file was not edited from what the X1 runs now, changes more than logic and new KNX data points (add_datapoint), or belongs to
 another project. --force overrides that after one more typed confirmation.
 
 Before anything is sent the current project is downloaded and saved as a backup. Connection data comes from the

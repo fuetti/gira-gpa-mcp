@@ -1,6 +1,7 @@
 """Edit logic pages of a project in memory and write the result to a NEW file.
 
-Only logic pages, nodes and connections are touched; every other archive entry is carried over unchanged.
+Only logic pages, nodes and connections are touched, and KNX data points can be added for group addresses the
+project already knows; every other archive entry is carried over unchanged.
 Nothing here talks to the X1.
 
 New nodes are cloned from an existing node of the same type in the same project, so port definitions and
@@ -11,6 +12,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import io
+import re
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
@@ -18,12 +20,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import values as port_values
-from .project import NS, Project, _CONN_RE, _NODE_RE, _PAGE_RE
+from .project import NS, Project, _CONN_RE, _NODE_RE, _PAGE_RE, ga_to_text
 
 ET.register_namespace("conf", NS.strip("{}"))
 
 PARKED = "00000000-0000-0000-0000-000000000000"
 _PORT_STEP = 24.0
+_KNX_CHANNEL = "de.gira.schema.channels.KnxGaChannel"
+_CHANNEL_RE = re.compile(r"/channels/\$[^/]+\.xml$")
+_KNX_DP_RE = re.compile(r"/channels/\$[^/]+/knxdatapoints/\$[^/]+\.xml$")
+_GA_INFO_RE = re.compile(r"/knxgroupaddressinformations/\$[^/]+\.xml$")
+# GPA writes an empty text as <x></x> and a missing value as <x />; these data point fields are always texts
+_DP_TEXT_FIELDS = ("Author", "Value", "LastValue", "DefaultValue", "Unit", "Resolution")
 
 
 class EditError(ValueError):
@@ -54,6 +62,77 @@ def _set(el: ET.Element, tag: str, value: str) -> None:
 def _get(el: ET.Element, tag: str) -> str:
     child = el.find(NS + tag)
     return (child.text or "").strip() if child is not None else ""
+
+
+def _ga_value(text: object) -> int:
+    """'main/middle/sub' -> 16 bit integer as stored in the project (inverse of project.ga_to_text)."""
+    m = re.fullmatch(r"\s*([0-9]{1,2})/([0-9])/([0-9]{1,3})\s*", text) if isinstance(text, str) else None
+    main, middle, sub = (int(x) for x in m.groups()) if m else (99, 99, 999)
+    if main > 31 or middle > 7 or sub > 255 or not (main or middle or sub):
+        raise EditError(f"'ga' must be a group address like '1/2/3', got {text!r}")
+    return (main << 11) | (middle << 8) | sub
+
+
+def _logical_name(name: str) -> str:
+    """As GPA's NamePropertyValidator.CreateLogicalName: blanks vanish, other characters outside [A-Za-z0-9-] become
+    their UTF-16 code in hex (no padding), a leading digit gets the prefix 'l-'."""
+    out = "".join(c if re.fullmatch(r"[A-Za-z0-9-]", c) else "" if c == " " else
+                  "".join(f"{u:X}" for u in memoryview(c.encode("utf-16-le")).cast("H")) for c in name)
+    return "l-" + out if out[:1].isdigit() else out
+
+
+def _dpt_of(type_urn: str) -> str:
+    """'DPST-1-1' -> '1.001'. Like GPA, only the first entry of a list counts. '' if it names no sub type."""
+    m = re.fullmatch(r"DPST-([0-9]+)-([0-9]+)", (type_urn.split() or [""])[0])
+    return f"{int(m.group(1))}.{int(m.group(2)):03d}" if m else ""
+
+
+def _xml_safe(text: str) -> bool:
+    """No control characters, surrogates or U+FFFE/U+FFFF: those do not survive in an XML file."""
+    return not re.search("[^\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]", text)
+
+
+def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -> str | None:
+    """For the upload: a description if entry ``name`` is a NEW KNX data point as add_datapoint builds it, for a group
+    address the device's project (``base``) lists and no other data point uses. None for everything else."""
+    m = re.fullmatch(r"(.*/channels/\$[^/]+)/knxdatapoints/\$([0-9a-f-]{36})\.xml", name)
+    if not m or name in base or name not in edited or m.group(1) + ".xml" not in base:
+        return None
+    try:
+        if _get(ET.fromstring(base[m.group(1) + ".xml"]), "ChannelTypeUrn") != _KNX_CHANNEL:
+            return None
+        el = ET.fromstring(edited[name])
+        value = _get(el, "ReadGroupAddress")
+        label, logical, dpt = _get(el, "EntityName"), _get(el, "LogicalName"), _get(el, "DataTypeKnx")
+        if (el.tag != NS + "KnxDataPoint" or _get(el, "EntityId") != m.group(2) or not label
+                or logical != _logical_name(label) or not value or value != _get(el, "WriteGroupAddress")):
+            return None
+        infos = [e for e in (ET.fromstring(d) for n, d in base.items() if _GA_INFO_RE.search(n))
+                 if _get(e, "GAValue") == value]
+        if len(infos) != 1 or not dpt or _dpt_of(_get(infos[0], "TypeUrn")) != dpt:
+            return None
+        for tag in ("ListenerGroupAddresses", "InvalidateGroupAddress1", "InvalidateGroupAddress2",
+                    "DisplayGroupAddress"):
+            box = el.find(NS + tag)
+            if box is not None and (len(box) or (box.text or "").strip()):
+                return None
+        type_fields = ("ValueTypeUrn", "DataPointTypeUrn", "SizeInBit")
+        same_type = False
+        for other, data in edited.items():
+            if other == name or not _KNX_DP_RE.search(other):
+                continue
+            o = ET.fromstring(data)
+            if (value in (_get(o, "ReadGroupAddress"), _get(o, "WriteGroupAddress"))
+                    or _get(o, "EntityName").lower() == label.lower()
+                    or _get(o, "LogicalName").lower() == logical.lower()):
+                return None
+            if other in base and _get(o, "DataTypeKnx") == dpt:
+                same_type = same_type or all(_get(o, t) == _get(el, t) for t in type_fields)
+        if not same_type:
+            return None
+    except (ET.ParseError, UnicodeError):
+        return None
+    return f"'{label}' (GA {ga_to_text(value)}, {dpt})"
 
 
 def _params(node: ET.Element, side: str) -> list[ET.Element]:
@@ -103,7 +182,12 @@ class LogicEditor:
 
     def _put(self, name: str, el: ET.Element) -> None:
         _set_if_present(el, "LastModified", _now())
-        self.changes[name] = _dump(el)
+        try:
+            data = _dump(el)
+            ET.fromstring(data)
+        except (ET.ParseError, UnicodeError):
+            raise EditError("a name or value contains characters that cannot be stored in the project") from None
+        self.changes[name] = data
         self._names.add(name)
 
     def _drop(self, name: str) -> None:
@@ -160,6 +244,7 @@ class LogicEditor:
         self._names = set(self._prj._names)
         self._aliases = {pid: {a: nid for nid, a in aliases(p).items()} for pid, p in self._prj.pages.items()}
         self._refs: dict[str, str] = {}
+        self._dp_refs: dict[str, str] = {}  # ref -> path of a data point created in this batch
         self._auto: set[str] = set()  # new nodes without explicit position
         self._moved: set[str] = set()  # nodes whose lines have to be routed again
         self._touched: set[str] = set()
@@ -185,6 +270,100 @@ class LogicEditor:
     @property
     def touched_pages(self) -> set[str]:
         return set(getattr(self, "_touched", set()))
+
+    # -------------------------------------------------------------- data points
+    def _knx_channel(self) -> str:
+        """Archive folder of the one channel that holds the KNX group address data points."""
+        found = [n for n in self._names
+                 if _CHANNEL_RE.search(n) and _get(self._xml(n), "ChannelTypeUrn") == _KNX_CHANNEL]
+        if len(found) != 1:
+            raise EditError(f"expected exactly one KNX group address channel in the project, found {len(found)}")
+        return found[0][:-4]
+
+    def _op_add_datapoint(self, op: dict) -> str:
+        """A KNX data point for a group address the project already knows. Built the way GPA creates data points
+        from the group address list; the type specific fields come from a data point of the same type."""
+        name = str(op.get("name") or "").strip()
+        if not name:
+            raise EditError("'name' is required")
+        if not _xml_safe(name):
+            raise EditError("'name' must not contain control or other unprintable characters")
+        ref = op.get("ref")
+        if ref and (str(ref).startswith("/")
+                    or any(d.name.lower() == str(ref).lower() for d in self._prj.search_datapoints(str(ref)))):
+            raise EditError(f"'ref' {ref!r} would hide an existing data point; choose another one")
+        value = _ga_value(op.get("ga"))
+        ga = ga_to_text(str(value))
+        channel = self._knx_channel()
+
+        infos = [e for e in (self._xml(n) for n in sorted(self._names) if _GA_INFO_RE.search(n))
+                 if _get(e, "GAValue") == str(value)]
+        if not infos:
+            raise EditError(f"group address {ga} is not in the project's group address list; import it from ETS into "
+                            "the project with GPA first")
+        if len(infos) > 1:
+            raise EditError(f"group address {ga} is listed {len(infos)} times in the project's group address list")
+        type_urn = _get(infos[0], "TypeUrn")
+        dpt = _dpt_of(type_urn)
+        if not dpt:
+            raise EditError(f"group address {ga} has no data point sub type (found '{type_urn or 'nothing'}'); "
+                            "set it in ETS and import again")
+
+        logical = _logical_name(name)
+        existing = [(n, self._xml(n)) for n in sorted(self._names) if _KNX_DP_RE.search(n)]
+        for _, e in existing:
+            other = _get(e, "EntityName")
+            if str(value) in (_get(e, "ReadGroupAddress"), _get(e, "WriteGroupAddress")):
+                raise EditError(f"group address {ga} already has the data point '{other}'")
+            if other.lower() == name.lower():
+                raise EditError(f"a data point named '{other}' already exists")
+            if _get(e, "LogicalName").lower() == logical.lower():
+                raise EditError(f"the logical name '{logical}' is already taken by '{other}', choose another name")
+        source, template = next(((n, e) for n, e in existing
+                                 if n.startswith(channel + "/") and _get(e, "DataTypeKnx") == dpt), (None, None))
+        if template is None:
+            used = sorted({_get(e, "DataTypeKnx") for _, e in existing} - {""})
+            raise EditError(f"no data point of type {dpt} in the project to copy the type settings from "
+                            f"(present: {used}); create the first one in GPA")
+
+        # parsed again with comments: GPA's data point files carry some, keep them
+        raw = self.changes.get(source) or self._prj._zip.read(source)
+        el = ET.fromstring(raw, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+        uid = str(uuid.uuid4())
+        now = _now()
+        for tag, text in (("EntityId", uid), ("EntityName", name), ("LogicalName", logical), ("Created", now),
+                          ("LastModified", now), ("Author", ""), ("ReadGroupAddress", str(value)),
+                          ("WriteGroupAddress", str(value)),
+                          # what GPA sets on a new data point; the template may have been changed by hand
+                          ("Enabled", "true"), ("Visible", "true"), ("ReadOperation", "true"),
+                          ("WriteOperation", "true"), ("EventOperation", "true"), ("EventAlways", "true"),
+                          ("Value", ""), ("LastValue", ""), ("DefaultValue", ""), ("DefaultValueInit", "none"),
+                          ("SaveValue", "false"), ("PermitReadFromBus", "false"), ("CacheTimeout", "0"),
+                          ("PollingInterval", "0")):
+            _set(el, tag, text)
+        for tag in ("ListenerGroupAddresses", "InvalidateGroupAddress1", "InvalidateGroupAddress2",
+                    "DisplayGroupAddress"):
+            box = el.find(NS + tag)
+            if box is not None:
+                box.text = None
+                for child in list(box):
+                    box.remove(child)
+        for child in el:
+            if child.text == "":
+                child.text = None
+
+        path = f"{channel}/knxdatapoints/${uid}.xml"
+        self._put(path, el)
+        texts = {*_DP_TEXT_FIELDS, *(t.decode() for t in re.findall(rb"<conf:(Format)></conf:Format>", raw))}
+        for tag in texts:
+            self.changes[path] = self.changes[path].replace(f"<conf:{tag} />".encode(),
+                                                            f"<conf:{tag}></conf:{tag}>".encode())
+        # make it visible to later operations of the same batch (self._prj keeps the state from before the batch)
+        self._prj._overlay[path] = self.changes[path]
+        self._prj._names.add(path)
+        if op.get("ref"):
+            self._dp_refs[op["ref"]] = "/" + path[len(f"projects/${self._prj.project_id}/"):-4]
+        return f"created data point '{name}' ({dpt}, GA {ga}) id={uid}"
 
     # -------------------------------------------------------------------- pages
     def _new_page(self, op: dict, template_id: str) -> tuple[str, str, str]:
@@ -306,6 +485,7 @@ class LogicEditor:
         return self._xml(self._node_files()[chosen.id]), note
 
     def _datapoint_path(self, key: str) -> str:
+        key = self._dp_refs.get(key, key)
         if key.startswith("/"):
             if self._prj.datapoint(key) is None:
                 raise EditError(f"data point path does not exist: {key}")

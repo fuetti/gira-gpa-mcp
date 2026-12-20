@@ -123,6 +123,7 @@ class DataPoint:
     kind: str  # knxdatapoints | internaldatapoints | devicedatapoints | other
     name: str
     value_type: str = ""
+    dp_type: str = ""  # last part of DataPointTypeUrn (Byte, Percent, Temperature, ...)
     dpt: str = ""
     read: bool | None = None
     write: bool | None = None
@@ -328,6 +329,7 @@ class Project:
                 kind=kind,
                 name=_t(e, "EntityName"),
                 value_type=_t(e, "ValueTypeUrn").rsplit(".", 1)[-1],
+                dp_type=_t(e, "DataPointTypeUrn").rsplit(".", 1)[-1],
                 dpt=_t(e, "DataTypeKnxString"),
                 read=b("ReadOperation"),
                 write=b("WriteOperation"),

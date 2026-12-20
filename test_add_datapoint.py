@@ -313,6 +313,27 @@ if HAVE_GPA and not any(ga_to_text(text(i, "GAValue")) == "31/7/250" for i in in
     check(text(x3, "DataTypeKnx") == "5.010" and text(x3, "DataTypeKnxString") == "5.010 DPT_Value_1_Ucount"
           and text(x3, "ValueTypeUrn").endswith("valuetypes.Byte") and text(x3, "Min") == "0" and text(x3, "Max") == "255"
           and text(x3, "SizeInBit") == "8", "5.010 on a new address: whole numbers 0..255, 8 bit")
+if HAVE_GPA:
+    e4 = LogicEditor(data, str(source))
+    page4 = next(iter(Project(data).pages.values())).name
+    msgs = e4.apply([
+        {"op": "add_datapoint", "name": "MCP Byte", "ga": "31/7/240", "dpt": "5.010", "ref": "b"},
+        {"op": "add_datapoint", "name": "MCP Temp", "ga": "31/7/241", "dpt": "9.001", "ref": "t"},
+        {"op": "add_datapoint", "name": "MCP Hum", "ga": "31/7/242", "dpt": "9.007", "ref": "h"},
+        {"op": "create_page", "name": "MCP Port Test", "ref": "pp"},
+        {"op": "add_node", "page": "pp", "type": "LogicModule.Nodes.DatapointEvent", "datapoint": "b", "ref": "eb"},
+        {"op": "add_node", "page": "pp", "type": "LogicModule.Nodes.DatapointAction", "datapoint": "b", "ref": "ab"},
+        {"op": "add_node", "page": "pp", "type": "LogicModule.Nodes.DatapointEvent", "datapoint": "h", "ref": "eh"},
+        {"op": "add_node", "page": "pp", "type": "LogicModule.Nodes.DatapointEvent", "datapoint": "t", "ref": "et"}])
+    with tempfile.TemporaryDirectory() as tmp:
+        again = Project(e4.save(str(Path(tmp, "p.gpa"))).read_bytes())
+    allnodes = list(again.find_page("MCP Port Test").nodes.values())
+    nodes = {n.name: n for n in allnodes if n.type.endswith("DatapointEvent")}
+    out = lambda k: nodes[k].outputs[0].port_type
+    check(out("MCP Byte") == "BYTE" and out("MCP Temp") == "TEMPERATURE" and out("MCP Hum") == "FLOAT",
+          f"event nodes take the port type of their data point ({[out(k) for k in ('MCP Byte', 'MCP Temp', 'MCP Hum')]})")
+    check(any(i.name == "Input" and i.port_type == i.minimal_type == "BYTE" for n in allnodes
+              if n.type.endswith("DatapointAction") for i in n.inputs), "action node input is BYTE for a byte data point")
 rejected([{"op": "add_datapoint", "name": "x", "ga": "31/7/251", "dpt": "99.999"}], "a type that does not exist")
 check(not HAVE_GPA or dptdefs.canonical("5.010") == "5.010" and "5.010" in dptdefs.all_types() and len(dptdefs.all_types()) > 250,
       "type catalogue covers the KNX sub types")

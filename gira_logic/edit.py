@@ -153,6 +153,34 @@ def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -
     return f"'{label}' (GA {ga_to_text(value)}, {dpt}{note})"
 
 
+def port_type_of(dp) -> str:
+    """Logic port type of a data point, as the upload derives it (data point type first, then value type)."""
+    from . import upload
+    if dp is None:
+        return ""
+    return upload._DP_TYPES.get(dp.dp_type) or upload._VALUE_TYPES.get(dp.value_type) or ""
+
+
+_BINARY_FAMILY = {"BINARY", "BOOL", "SWITCH", "UPDOWN"}
+
+
+def _sync_ports(el: ET.Element, port_type: str) -> None:
+    """Give the value port of a data point node (Output of an event, Input of an action) the data point's type."""
+    if not port_type:
+        return
+    kind = _get(el, "Type").rsplit(".", 1)[-1]
+    side, name = ("Outputs", "Output") if kind == "DatapointEvent" else ("Inputs", "Input")
+    p = _param(el, side, name)
+    if p is None:
+        return
+    current = p.get("EffectivePortType") or ""
+    if current == port_type or (current in _BINARY_FAMILY and port_type in _BINARY_FAMILY):
+        return
+    p.set("EffectivePortType", port_type)
+    if "MinimalPortType" in p.attrib:
+        p.set("MinimalPortType", port_type)
+
+
 def _params(node: ET.Element, side: str) -> list[ET.Element]:
     box = node.find(NS + side)
     return [] if box is None else box.findall(NS + "Parameter")
@@ -538,13 +566,14 @@ class LogicEditor:
         if dp is not None:
             def same_type(n) -> bool:
                 other = self._prj.datapoint(n.datapoint.datapoint_path) if n.datapoint else None
-                return other is not None and other.value_type == dp.value_type
+                return other is not None and port_type_of(other) == port_type_of(dp)
 
             matching = [n for n in candidates if same_type(n)]
             if matching:
                 candidates = matching
             else:
-                note = f" WARNING: no existing node of this type uses a {dp.value_type} data point, check the port type"
+                note = (f" NOTE: no existing node of this type uses a {port_type_of(dp) or dp.value_type} data point; "
+                        "its value port was set to that type")
         # prefer plain nodes (no auto-inserted converter), then stable order
         chosen = sorted(candidates, key=lambda n: (n.id not in self._node_files(), n.id))[0]
         return self._xml(self._node_files()[chosen.id]), note
@@ -642,6 +671,7 @@ class LogicEditor:
             if dp_path is None:
                 raise EditError("this node type needs 'datapoint'")
             dp_param.set("EntityId", dp_path)
+            _sync_ports(el, port_type_of(self._prj.datapoint(dp_path)))
         elif dp_path is not None:
             raise EditError("this node type takes no data point")
         nid = str(uuid.uuid4())
@@ -688,6 +718,7 @@ class LogicEditor:
                 raise EditError("this node type takes no data point")
             old = self._datapoint_name(dp_param.get("EntityId"))
             dp_param.set("EntityId", self._datapoint_path(op["datapoint"]))
+            _sync_ports(el, port_type_of(self._prj.datapoint(dp_param.get("EntityId"))))
             if "name" not in op and _get(el, "NodeName") in ("", old):
                 _set(el, "NodeName", self._datapoint_name(dp_param.get("EntityId")))
         if op.get("values"):

@@ -64,7 +64,7 @@ file in GPA, review and commission it there. Commissioning an outdated file repl
   ETS, and a clash with an address only ETS knows cannot be detected. The list itself is not changed.
   Read, write and event are on, as GPA sets them. The type settings (value type, range, unit, size, name) are copied
   from a data point of the same type if the project has one. Otherwise they are **derived the way GPA derives them**,
-  from three files of the local GPA installation (nothing of them is stored in this repository):
+  from three files of the local GPA installation (a slim facts-only table generated from them is bundled, see below):
   `Knx2GdsTypeMapping.xml` (range, unit, URN; a sub type without its own entry takes its main type's), `knx_master.xml`
   (names, size) and the `definitions.xml` of a device package under `ProgramData\Gira\Gira Project Assistant\
   MetaDataPackages` (value type per URN). That covers about 300 types, e.g. `5.010` is a byte, range 0..255,

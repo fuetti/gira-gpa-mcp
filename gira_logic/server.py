@@ -131,7 +131,7 @@ TOOLS = [
             "KNX data point types GPA can create and what it stores for them (value type, range, unit, size). With "
             "'dpt' (like '5.010') shows that type; with 'search' lists matching types by name or text; without "
             "arguments lists the main types. add_datapoint uses the same definitions when the project has no data "
-            "point of a type yet. Needs the GPA installation on the same machine."
+            "point of a type yet. Works without GPA (bundled table)."
         ),
         "inputSchema": {
             "type": "object",
@@ -485,7 +485,10 @@ def t_dpt_info(a: dict) -> str:
     try:
         if a.get("dpt"):
             i = dptdefs.type_info(str(a["dpt"]))
-            f = dptdefs.xml_fields(str(a["dpt"]))
+            try:
+                f = dptdefs.xml_fields(str(a["dpt"]))
+            except dptdefs.DptError as e:
+                return f"{i.dpt_string}: {i.text}\nGPA type {i.urn}, range {i.min}..{i.max}, {i.size_in_bit} bit. Not creatable: {e}"
             return "\n".join([f"{i.dpt_string}: {i.text}", f"size {i.size_in_bit} bit | range {f['Min']}..{f['Max']} | "
                               f"unit '{i.unit}' | resolution '{i.resolution}' | max length {i.max_len}",
                               f"GPA data point type {i.urn} (value type {i.value_type_urn.rsplit('.', 1)[-1]})",

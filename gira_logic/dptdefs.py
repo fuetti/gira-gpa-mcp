@@ -1,7 +1,7 @@
 """KNX data point types the way GPA derives them, so a data point of ANY type can be created without a template.
 
 GPA builds the type specific fields of a KNX data point (``Knx2GdsTypeService`` / ``DataPointProducer``) from three
-files that ship with the installation; this module reads the same ones (nothing of them is copied into this project):
+files that ship with the installation; this module reads the same ones (a slim table of facts from them ships as dpt_table.json):
 
 * ``Knx2GdsTypeMapping.xml`` (GPA folder): per main type ('5.x') or sub type ('9.001') the data point URN, Min, Max,
   Resolution, Unit, MaxLen and Format. A sub type without its own entry takes the entry of its main type.
@@ -109,14 +109,17 @@ def _tables() -> tuple[dict, dict, dict, dict]:
             raise DptError(f"cannot read the type table {f}: {e}") from e
     try:
         return _read_installation()
-    except DptError:
+    except (DptError, OSError, ValueError, KeyError, ET.ParseError):
         return _bundled()
 
 
 def _bundled() -> tuple[dict, dict, dict, dict]:
     """Slim table shipped with this project (facts only, no descriptive texts); see README for its sources."""
-    d = json.loads((Path(__file__).with_name("dpt_table.json")).read_text(encoding="utf-8"))
-    return d["mapping"], d["mains"], d["subs"], {k: tuple(v) for k, v in d["defs"].items()}
+    try:
+        d = json.loads((Path(__file__).with_name("dpt_table.json")).read_text(encoding="utf-8"))
+        return d["mapping"], d["mains"], d["subs"], {k: tuple(v) for k, v in d["defs"].items()}
+    except (OSError, ValueError, KeyError) as e:
+        raise DptError(f"the bundled type table cannot be read: {e}") from e
 
 
 def _read_installation() -> tuple[dict, dict, dict, dict]:
@@ -195,7 +198,9 @@ def _bound(value_type_urn: str, text: str, is_max: bool) -> str:
         raise DptError(f"GPA gives no {'maximum' if is_max else 'minimum'} for value type {kind}; "
                        "create one data point of this type in GPA first")
     if kind in ("Date", "DateTime"):
-        # GPA keeps the local date as a UTC time stamp
+        # GPA keeps the local date as a UTC time stamp of the PC's time zone: not reproducible on another host
+        raise DptError("date types are not derived (GPA writes their range in its PC's time zone); "
+                       "create one data point of this type in GPA first")
         try:
             local = datetime.strptime(text, "%Y-%m-%d").astimezone()
         except ValueError as e:
@@ -212,6 +217,10 @@ def _bound(value_type_urn: str, text: str, is_max: bool) -> str:
 
 def xml_fields(dpt: str) -> dict[str, str]:
     """The type specific elements of a KNX data point file for this type, tag name -> text."""
+    if parse_dpt(dpt)[0] == 2:
+        # GPA's mapping says Byte (0..3), but the one such data point GPA itself wrote is binary; unresolved
+        raise DptError("type 2.xxx (1-bit controlled) is not derived: GPA's own data point differs from its mapping; "
+                       "create one in GPA first")
     i = type_info(dpt)
     return {"ValueTypeUrn": i.value_type_urn, "ValueSubTypeUrn": i.value_subtype_urn, "DataPointTypeUrn": i.urn,
             "Min": _bound(i.value_type_urn, i.min, False), "Max": _bound(i.value_type_urn, i.max, True),
@@ -231,6 +240,9 @@ def all_types() -> list[str]:
         _, a, b = sid.split("-")
         if f"{a}.x" in mapping and mapping[f"{a}.x"]["urn"] in defs:
             out.append(f"{int(a)}.{int(b):03d}")
+    for key, m in mapping.items():
+        if not key.endswith(".x") and m["urn"] in defs and f"DPST-{key.split('.')[0]}-{int(key.split('.')[1])}" in subs:
+            out.append(key)
     return sorted(set(out), key=lambda s: (int(s.split(".")[0]), s))
 
 

@@ -145,11 +145,14 @@ def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -
                 return None
             if other in base and _get(o, "DataTypeKnx") == dpt:
                 same_type = same_type or all(_get(o, t) == _get(el, t) for t in type_fields)
-        if not same_type and not _matches_definition(el, dpt):
-            return None
+        derived_note = ""
+        if not same_type:
+            if not _matches_definition(el, dpt):
+                return None
+            derived_note = ", type settings derived from GPA's type definition, not copied from a data point"
     except (ET.ParseError, UnicodeError):
         return None
-    note = "" if infos else ", NEW group address that is not in the project's list"
+    note = derived_note + ("" if infos else ", NEW group address that is not in the project's list")
     return f"'{label}' (GA {ga_to_text(value)}, {dpt}{note})"
 
 
@@ -164,21 +167,23 @@ def port_type_of(dp) -> str:
 _BINARY_FAMILY = {"BINARY", "BOOL", "SWITCH", "UPDOWN"}
 
 
-def _sync_ports(el: ET.Element, port_type: str) -> None:
+def _sync_ports(el: ET.Element, port_type: str) -> str:
     """Give the value port of a data point node (Output of an event, Input of an action) the data point's type."""
-    if not port_type:
-        return
     kind = _get(el, "Type").rsplit(".", 1)[-1]
+    if not port_type or kind not in ("DatapointEvent", "DatapointAction"):
+        return ""
     side, name = ("Outputs", "Output") if kind == "DatapointEvent" else ("Inputs", "Input")
     p = _param(el, side, name)
     if p is None:
-        return
+        return ""
     current = p.get("EffectivePortType") or ""
     if current == port_type or (current in _BINARY_FAMILY and port_type in _BINARY_FAMILY):
-        return
+        return ""
     p.set("EffectivePortType", port_type)
     if "MinimalPortType" in p.attrib:
         p.set("MinimalPortType", port_type)
+    return (f" NOTE: the value port changed from {current} to {port_type}"
+            + (" and is connected: check the connection" if p.get("IsConnected", "").lower() == "true" else ""))
 
 
 def _params(node: ET.Element, side: str) -> list[ET.Element]:
@@ -369,6 +374,8 @@ class LogicEditor:
         wanted = str(op.get("dpt") or "").strip()
         if wanted and not re.fullmatch(r"[0-9]+\.[0-9]{3,4}", wanted):
             raise EditError(f"'dpt' must be a KNX data point type like '1.001', got {wanted!r}")
+        if wanted:
+            wanted = dptdefs.canonical(wanted)
         if not infos and not wanted:
             raise EditError(f"group address {ga} is not in the project's group address list. Check it; if it is meant "
                             "to be a new address, give its type as 'dpt' (like '1.001')")
@@ -566,7 +573,7 @@ class LogicEditor:
         if dp is not None:
             def same_type(n) -> bool:
                 other = self._prj.datapoint(n.datapoint.datapoint_path) if n.datapoint else None
-                return other is not None and port_type_of(other) == port_type_of(dp)
+                return other is not None and bool(port_type_of(dp)) and port_type_of(other) == port_type_of(dp)
 
             matching = [n for n in candidates if same_type(n)]
             if matching:
@@ -718,7 +725,7 @@ class LogicEditor:
                 raise EditError("this node type takes no data point")
             old = self._datapoint_name(dp_param.get("EntityId"))
             dp_param.set("EntityId", self._datapoint_path(op["datapoint"]))
-            _sync_ports(el, port_type_of(self._prj.datapoint(dp_param.get("EntityId"))))
+            port_note = _sync_ports(el, port_type_of(self._prj.datapoint(dp_param.get("EntityId"))))
             if "name" not in op and _get(el, "NodeName") in ("", old):
                 _set(el, "NodeName", self._datapoint_name(dp_param.get("EntityId")))
         if op.get("values"):
@@ -739,7 +746,7 @@ class LogicEditor:
                     _set(loc, axis.upper(), f"{float(op[axis]):g}")
         self._put(path, el)
         self._touched.add(pid)
-        return f"changed node {op['node']}"
+        return f"changed node {op['node']}" + locals().get("port_note", "")
 
     def _op_delete_node(self, op: dict) -> str:
         pid = self._page(op.get("page", ""))

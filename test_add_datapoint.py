@@ -335,6 +335,11 @@ if HAVE_GPA:
     check(any(i.name == "Input" and i.port_type == i.minimal_type == "BYTE" for n in allnodes
               if n.type.endswith("DatapointAction") for i in n.inputs), "action node input is BYTE for a byte data point")
 rejected([{"op": "add_datapoint", "name": "x", "ga": "31/7/251", "dpt": "99.999"}], "a type that does not exist")
+if HAVE_GPA:
+    rejected([{"op": "add_datapoint", "name": "x", "ga": "31/7/252", "dpt": "19.001"}], "date type is not derived")
+    e5 = LogicEditor(data, str(source))
+    check("5.010" in e5.apply([{"op": "add_datapoint", "name": "MCP Canon", "ga": "31/7/253", "dpt": "05.010"}])[0],
+          "a type written as 05.010 is taken as 5.010")
 check(not HAVE_GPA or dptdefs.canonical("5.010") == "5.010" and "5.010" in dptdefs.all_types() and len(dptdefs.all_types()) > 250,
       "type catalogue covers the KNX sub types")
 
@@ -342,7 +347,7 @@ if HAVE_GPA:
     from gira_logic import server as _srv
     answer = _srv.t_dpt_info({"dpt": "5.010"})
     check("DPT_Value_1_Ucount" in answer and "0..255" in answer and "Byte" in answer, "dpt_info shows 5.010")
-    check("DPT_Value_Temp" in _srv.t_dpt_info({"search": "temperature"}), "dpt_info search")
+    check("DPT_Value_Temp" in _srv.t_dpt_info({"search": "Value_Temp"}), "dpt_info search")
     check("not a KNX" in _srv.t_dpt_info({"dpt": "x"}), "dpt_info rejects a malformed type")
 
 print("ALL PASS" if ok else "FAILED")

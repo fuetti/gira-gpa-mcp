@@ -51,6 +51,7 @@ class Port:
     value: str | None = None
     datapoint_path: str | None = None  # only for Type="datapoint" parameters
     wireable: bool = False  # IsInput="True": can be fed by a connection (otherwise a fixed parameter)
+    minimal_type: str = ""  # MinimalPortType: what GPA checks connections against
 
 
 @dataclass
@@ -270,6 +271,7 @@ class Project:
                     value=a.get("Value"),
                     datapoint_path=(a.get("EntityId") if a.get("Type") == "datapoint" else None),
                     wireable=a.get("IsInput", "False").lower() == "true",
+                    minimal_type=a.get("MinimalPortType", ""),
                 )
             )
         return ports

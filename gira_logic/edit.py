@@ -190,6 +190,10 @@ def zip_entry(name: str, existing: dict[str, zipfile.ZipInfo]) -> zipfile.ZipInf
     return info
 
 
+# parameter that switches an optional input on (GPA: CreateRestartAndReinitializeInputs)
+_OPTIONAL_INPUTS = {"HasRestart": "Restart", "HasReinitialize": "Reinitialize"}
+
+
 class LogicEditor:
     def __init__(self, data: bytes, source: str = ""):
         self.data = data
@@ -551,7 +555,8 @@ class LogicEditor:
                 raise EditError(f"InputCount: {err}") from None
             self._set_input_count(el, count)
             values = {**values, "InputCount": count}
-        for name, value in values.items():
+        # switches first: they decide which inputs exist
+        for name, value in sorted(values.items(), key=lambda item: item[0] not in _OPTIONAL_INPUTS):
             p = _param(el, "Inputs", name)
             if p is None or p.get("Type") == "datapoint":
                 valid = [q.get("Name") for q in _params(el, "Inputs") if q.get("Type") != "datapoint"]
@@ -568,6 +573,21 @@ class LogicEditor:
                     raise EditError(f"parameter '{name}': {err}") from None
                 p.set("IsNull", "FALSE")
                 p.set("Value", text)
+            if name in _OPTIONAL_INPUTS:
+                self._sync_optional_input(el, p, _OPTIONAL_INPUTS[name])
+
+    def _sync_optional_input(self, el: ET.Element, switch: ET.Element, name: str) -> None:
+        box = el.find(NS + "Inputs")
+        port = _param(el, "Inputs", name)
+        if switch.get("Value") != "Yes":
+            if port is not None:
+                box.remove(port)
+        elif port is None:
+            port = ET.Element(NS + "Parameter", {
+                "Name": name, "IsNull": "FALSE", "Value": "FALSE", "IsVisible": "True", "EffectivePortType": "BINARY",
+                "IsInput": "True", "IsConnected": "False", "MinimalPortType": "BINARY"})
+            port.tail = switch.tail
+            box.insert(list(box).index(switch) + 1, port)
 
     def _set_input_count(self, el: ET.Element, count: int) -> None:
         box = el.find(NS + "Inputs")
@@ -611,7 +631,9 @@ class LogicEditor:
             for p in _params(el, side):
                 if "IsConnected" in p.attrib:
                     p.set("IsConnected", "False")
-        self._set_values(el, op.get("values") or {})
+        # the copied node may have optional inputs switched on; a new one starts without unless asked for
+        off = {name: "No" for name in _OPTIONAL_INPUTS if _param(el, "Inputs", name) is not None}
+        self._set_values(el, {**off, **(op.get("values") or {})})
         loc = el.find(NS + "Location")
         if "x" in op and "y" in op:
             _set(loc, "X", f"{float(op['x']):g}")

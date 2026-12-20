@@ -1,4 +1,4 @@
-"""Mutation test for the semantic rules W009, W011, W012, W013, W014, W015.
+"""Mutation test for the semantic rules E009, E012, W012, W013, W014, W015.
 Usage: python negative_test_rules2.py <project.zip>
 Each rule is triggered on its own copy and must show up as a *new* finding compared with the untouched project.
 """
@@ -53,14 +53,14 @@ def new_codes(prj):
 pages = [p for p in base_prj.pages.values() if p.assigned]  # parked pages are not linted in project mode
 results = {}
 
-# W009: gate with InputCount larger than the wired inputs
+# E009: gate with InputCount larger than the wired inputs
 for p in pages:
     g = next((n for n in p.nodes.values() if n.type.endswith("AndGate")), None)
     if g:
         cnt = g.port("InputCount", True)
         f = node_file(g)
         mut = lambda t, c=cnt: re.sub(r'(Name="InputCount"[^>]*?Value=")%s(")' % c.value, lambda m: f"{m.group(1)}{int(c.value) + 1}{m.group(2)}", t) if 'Value="%s" Name="InputCount"' % c.value not in t else t.replace('Value="%s" Name="InputCount"' % c.value, 'Value="%d" Name="InputCount"' % (int(c.value) + 1))
-        results["W009"] = new_codes(rebuild({f: mut}))
+        results["E009"] = new_codes(rebuild({f: mut}))
         break
 
 # W012: action input declared STRING for a Binary data point
@@ -72,7 +72,7 @@ for p in pages:
         results["W012"] = new_codes(rebuild({f: lambda t: t.replace('Name="Input" IsVisible="True" EffectivePortType="BINARY"', 'Name="Input" IsVisible="True" EffectivePortType="STRING"', 1)}))
         break
 
-# W011: source output type STRING feeding a BINARY input
+# E012: source output type STRING feeding a BINARY input
 done = False
 for p in pages:
     for c in p.connections:
@@ -81,7 +81,7 @@ for p in pages:
             sp, dp = s.port(c.src_port, False), d.port(c.dst_port, True)
             if sp and dp and sp.port_type == "BINARY" and dp.port_type == "BINARY":
                 f = node_file(s)
-                results["W011"] = new_codes(rebuild({f: lambda t, nm=c.src_port: re.sub(r'(<conf:Parameter Name="%s"[^>]*EffectivePortType=")BINARY"' % re.escape(nm), r'\1STRING"', t, count=1)}))
+                results["E012"] = new_codes(rebuild({f: lambda t, nm=c.src_port: re.sub(r'(<conf:Parameter Name="%s"[^>]*EffectivePortType=")BINARY"' % re.escape(nm), r'\1STRING"', t, count=1)}))
                 done = True
                 break
     if done:
@@ -126,7 +126,7 @@ for p in pages:
         break
 
 ok = True
-for code in ("W009", "W011", "W012", "W013", "W014", "W015"):
+for code in ("E009", "E012", "W012", "W013", "W014", "W015"):
     got = results.get(code, {})
     hit = code in got
     ok &= hit

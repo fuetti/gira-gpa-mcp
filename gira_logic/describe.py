@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from .docs import catalog
 from .livepage import mask_value
 from .project import Node, Page, Project
 
@@ -69,6 +70,14 @@ def describe_page(prj: Project, page: Page) -> str:
                 ports[c.dst_port].append(f"{al[c.src]}.{c.src_port}")
         for port, srcs in ports.items():
             lines.append(f"  {', '.join(srcs)}  ->  {al[dst]}.{port}")
+    docs = catalog(prj)
+    third = sorted({n.type for n in page.nodes.values() if n.type in docs and docs[n.type].third_party})
+    if third:
+        lines.append("Third-party building blocks on this page (vendor's short text; node_docs gives the help):")
+        for t in third:
+            d = docs[t]
+            lines.append(f"  {t.rsplit('.', 1)[-1]} ({d.manifest.get('Author', '?')}, {d.manifest.get('Version', '?')}): "
+                         f"{d.tooltip('de')[:300] or '-'}")
     return "\n".join(lines)
 
 

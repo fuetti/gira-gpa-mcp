@@ -104,10 +104,13 @@ Errors: `E001` dangling connection · `E002` unknown port · `E003` missing data
 `E005` duplicate connection id · `E006` feedback loop inside a page (GPA cannot commission it) · `E007` data point
 node unbound · `E008` converter block attached to nothing.
 
-Warnings: `W001`/`W002` IsConnected flag mismatch · `W003` write to non-writable data point · `W004` input without
-source or value · `W005` isolated node · `W008` loop across data points/pages ·
-`W009` gate input not wired (InputCount larger than wired inputs) · `W010` wired input hidden by InputCount ·
-`W011` incompatible port types (bool/number/text/time family) · `W012` node port type vs data point value type ·
+As GPA's own check (rules taken from its code): `E009` input not connected (even if it has a value) · `E010` parameter not set ·
+`E011` line on a hidden port · `E012` incompatible port types (GPA's type tree). **Not covered:** the checks built into the
+single building blocks, value ranges, device memory limits and whether a node library is outdated.
+
+Warnings: `W001`/`W002` IsConnected flag mismatch · `W003` write to non-writable data point · `W005` isolated node · `W008` loop across data points/pages ·
+`W010` wired input hidden by InputCount ·
+`W012` node port type vs data point value type ·
 `W013` dead branch (fed node whose output is unused) · `W014` node drives others but is never triggered ·
 `W015` bound data point is disabled · `W016` KNX data point without any group address · `W017` switch data point fed only by edge-detector outputs
 (`RisingEdge`/`FallingEdge` emit TRUE only, verified in the decompiled node library), so the logic can never write FALSE.
@@ -117,10 +120,19 @@ that is read and written back through the logic …).
 
 Calibration: the rules were tuned on a real X1 project (31 pages, 844 nodes, 925 connections) and a second small
 project so they report no errors on pages that run. Several sources feeding one input is legal in GPA
-(only `I007`). Type families come from the connections found there; `ANY` is never flagged.
+(only `I007`). The upload refuses errors the device's project does not already have.
 
-Tests: `negative_test.py` (E001–E004) and `negative_test_rules2.py` (W009, W011–W015) break a copy on purpose
-and assert that the finding appears.
+Tests: `negative_test.py` (E001–E004) and `negative_test_rules2.py` (E009, E012, W012–W015) break a copy on purpose
+and assert that the finding appears. `test_gpa_rules.py` covers GPA's port errors, the optional restart inputs of new
+nodes and that an upload with new errors is refused.
+
+## Documentation of building blocks
+
+`node_docs` returns what the node packages inside the project say about each block, third-party ones included: short
+text, author, version, licence, the help page as plain text and its web links (not fetched). For Gira's own blocks it
+reads the help installed with GPA (`GIRA_HELP_DIR` overrides the folder). `describe_logic_page` adds the short texts of
+the third-party blocks on a page. These texts are written by others; the tool marks them as information, not
+instructions.
 
 ## Live access to the X1 (read-only)
 

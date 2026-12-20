@@ -10,7 +10,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .project import Node, Page, Project
+from .project import Node, Page, Port, Project
 
 
 @dataclass
@@ -49,6 +49,39 @@ _DP_FAMILY = {
 
 def _port_family(t: str) -> str | None:
     return _PORT_FAMILY.get(t.upper())  # ANY / unknown -> None (never flagged)
+
+
+# Base type of every port type, copied from GPA (LogicModule.ObjectModel PortTypeManager). A type is assignable to
+# itself and to every type above it. Enumerations and structures are registered at run time and are not listed.
+_BASE = {
+    "ANY": None, "BINARY": "ANY", "BOOL": "BINARY", "SWITCH": "BINARY", "UPDOWN": "BINARY",
+    "NUMBER": "ANY", "FLOAT": "NUMBER", "TEMPERATURE": "FLOAT", "PERCENT": "FLOAT", "DEGREE": "FLOAT",
+    "INTEGER": "NUMBER", "BYTE": "INTEGER", "WORD": "INTEGER", "DWORD": "INTEGER", "INT64": "INTEGER",
+    "QWORD": "INTEGER", "TIMESPAN": "NUMBER", "TIME": "TIMESPAN", "DATE": "ANY", "DATETIME": "DATE",
+    "STRING": "ANY", "DATAPOINT": "ANY",
+}
+
+# the errors GPA's own check ("Prüfen") reports and that depend on a page being assigned to a device
+GPA_PORT_ERRORS = ("E009", "E010", "E011", "E012")
+
+
+def _assignable(source: str, target: str) -> bool:
+    while source:
+        if source == target:
+            return True
+        source = _BASE.get(source)
+    return False
+
+
+def types_fit(target: Port, source: Port) -> bool:
+    """GPA's LogicEditorValidator.CheckConnectionTypes. Types this list does not know are not judged."""
+    wanted = (target.minimal_type or target.port_type).upper()
+    least, actual = source.minimal_type.upper(), source.port_type.upper()
+    if wanted == "ANY" or wanted not in _BASE:
+        return True
+    if least:
+        return least not in _BASE or _assignable(least, wanted)
+    return actual not in _BASE or _assignable(wanted, actual) or _assignable(actual, wanted)
 
 
 def _label(n: Node) -> str:
@@ -93,12 +126,13 @@ def validate_page(prj: Project, page: Page) -> list[Issue]:
         if dp is None:
             add("error", "E002", dst, f"Connection uses input '{c.dst_port}' which the node does not have (inputs: {[p.name for p in dst.inputs if not p.datapoint_path]}).")
         incoming[(dst.id, c.dst_port)].append(src.id)
-        if sp and dp and sp.port_type and dp.port_type and sp.port_type != dp.port_type:
-            fa, fb = _port_family(sp.port_type), _port_family(dp.port_type)
-            if fa and fb and fa != fb:
-                add("warning", "W011", dst, f"Incompatible types: {_label(src)}.{c.src_port} ({sp.port_type}) -> .{c.dst_port} ({dp.port_type}); a type converter is probably missing.")
-            else:
-                add("info", "I003", dst, f"Type change on connection {_label(src)}.{c.src_port} ({sp.port_type}) -> .{c.dst_port} ({dp.port_type}).")
+        for node, port, end in ((src, sp, "output"), (dst, dp, "input")):
+            if port and not port.visible and not node.is_converter:
+                add("error", "E011", node, f"Connection uses {end} '{port.name}', which is hidden on this node.")
+        if sp and dp and not types_fit(dp, sp):
+            add("error", "E012", dst, f"Incompatible types: {_label(src)}.{c.src_port} ({sp.minimal_type or sp.port_type}) -> .{c.dst_port} ({dp.minimal_type or dp.port_type}); a type converter is probably missing.")
+        elif sp and dp and sp.port_type and dp.port_type and sp.port_type != dp.port_type:
+            add("info", "I003", dst, f"Type change on connection {_label(src)}.{c.src_port} ({sp.port_type}) -> .{c.dst_port} ({dp.port_type}).")
         hosts = {(n.parent_node, n.port_name) for n in page.nodes.values() if n.is_converter}
         if sp and not sp.connected and not src.is_converter and (src.id, c.src_port) not in hosts:
             add("warning", "W001", src, f"Output '{c.src_port}' is wired but flagged IsConnected=False.")
@@ -142,19 +176,22 @@ def validate_page(prj: Project, page: Page) -> list[Issue]:
             wired = bool(incoming.get((n.id, p.name)))
             if p.connected and not wired:
                 add("warning", "W002", n, f"Input '{p.name}' is flagged connected but has no connection.")
-            if p.is_null and not wired and p.value is None and n.id in touched:  # isolated nodes get W005 only
-                add("warning", "W004", n, f"Input '{p.name}' is neither wired nor given a value.")
-        # --- gates: InputCount must match the wired inputs
+            # GPA's rule: every input needs a line, even with a value set; every parameter needs a value
+            if n.is_converter or wired:
+                continue
+            if p.wireable:
+                add("error", "E009", n, f"Input '{p.name}' is not connected.")
+            elif p.is_null:
+                add("error", "E010", n, f"Parameter '{p.name}' is not set.")
+        # --- gates: lines on inputs that InputCount hides
         cnt_p = n.port("InputCount", True)
         if n.type.endswith(("AndGate", "OrGate")) and cnt_p and (cnt_p.value or "").isdigit():
             count = int(cnt_p.value)
             wired_idx = {int(m.group(1)) for (nid, port) in incoming if nid == n.id and (m := re.fullmatch(r"Input(\d+)", port))}
-            fixed = {i for i in range(1, count + 1)
-                     if (p := n.port(f"Input{i}", True)) is not None and not p.is_null and p.value is not None}
-            missing = [i for i in range(1, count + 1) if i not in wired_idx | fixed]
             extra = sorted(i for i in wired_idx if i > count)
-            if missing and n.id in touched:
-                add("warning", "W009", n, f"Gate has InputCount={count} but Input{', Input'.join(map(str, missing))} not wired (floating gate input).")
+            for i in range(1, count + 1):  # GPA creates the inputs from InputCount and wants each one connected
+                if n.port(f"Input{i}", True) is None and i not in wired_idx:
+                    add("error", "E009", n, f"Input 'Input{i}' is not connected.")
             if extra:
                 add("warning", "W010", n, f"Input{', Input'.join(map(str, extra))} wired but InputCount={count}; those inputs are hidden/ignored.")
         has_out = any(c.src == n.id for c in page.connections)
@@ -294,7 +331,8 @@ def validate_project(prj: Project) -> list[Issue]:
         if not page.assigned:
             # parked page: it never runs, so keep structural errors and the I009 note, drop warnings/infos
             # (use validate_logic with the page id to lint such a page completely)
-            found = [i for i in found if i.severity == "error" or i.code == "I009"]
+            # GPA does not check parked pages, so their missing wires are not errors of the project
+            found = [i for i in found if (i.severity == "error" and i.code not in GPA_PORT_ERRORS) or i.code == "I009"]
         issues.extend(found)
     issues.extend(_cross_page(prj))
     issues.extend(_datapoint_cycles(prj))

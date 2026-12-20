@@ -15,6 +15,8 @@ from pathlib import Path
 
 from . import upload
 from .edit import base_fingerprint, fingerprint
+from .project import Project
+from .validate import validate_page
 
 BACKUP_DIR = Path(__file__).resolve().parent.parent.parent / "backups"  # outside the public repository
 
@@ -77,9 +79,22 @@ def prepare(current: bytes, backup: Path, source: bytes | None, restore: bool, h
         elif base != fingerprint(current):
             problems.append("Die Datei wurde nicht vom aktuellen Stand des X1 aus bearbeitet. Neuere Änderungen "
                             "gingen verloren. Neu laden (load_project x1) und erneut bearbeiten.")
+        new = _new_errors(current, source)
+        if new:
+            problems.append(f"{len(new)} neue Fehler, die auch die GPA-Prüfung melden würde: " + "; ".join(new[:10]))
         if plan.outside_logic:
             problems.append(f"{len(plan.outside_logic)} Einträge außerhalb der Logik würden mit hochgeladen.")
     return Prepared(current, backup, payload, url, warnings, problems, differences(current, payload))
+
+
+def _new_errors(current: bytes, edited: bytes) -> list[str]:
+    """Errors on assigned pages that the edited project has and the device's project does not."""
+    def errors(data: bytes) -> list[str]:
+        prj = Project(data)
+        return [f"{i.page} | {i.node} | {i.code} {i.message}" for page in prj.pages.values() if page.assigned
+                for i in validate_page(prj, page) if i.severity == "error"]
+
+    return sorted((Counter(errors(edited)) - Counter(errors(current))).elements())
 
 
 def send_and_verify(p: Prepared, send, fetch, login: tuple, confirmation: str, say, wait: float, attempts: int) -> bool:

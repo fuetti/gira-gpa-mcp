@@ -70,7 +70,13 @@ file in GPA, review and commission it there. Commissioning an outdated file repl
   MetaDataPackages` (value type per URN). That covers about 300 types, e.g. `5.010` is a byte, range 0..255,
   8 bit. Checked against all 241 KNX data points of one project: every field matches (one `2.001` data point made by
   GPA differs: GPA stored it as binary, its mapping says byte). A few types cannot be derived (date `11.x`, whose
-  range GPA does not list) and are refused with a message. `dpt_info` shows what GPA stores for a type. A type created
+  range GPA does not list) and are refused with a message. `dpt_info` shows what GPA stores for a type.
+  The tables are read from the GPA installation if it is there, else from a file named by `GIRA_DPT_TABLE` (or
+  `~/.gira-dpt-types.json`; write one with `python -m gira_logic.dptdefs --export FILE` where GPA is installed), else
+  from `gira_logic/dpt_table.json`, which ships with this project and works on any host. That bundled table holds
+  facts only (DPT number, technical name, size, data point URN, value type, range, unit), no descriptive texts; the
+  mapping values originate from Gira Project Assistant's type mapping and the names and sizes from the KNX
+  Association's data point type list (as in ETS). It was generated with `--export-slim`. A type created
   this way is checked at upload time against the same definition. GPA opened and listed such data points
   (see the test script), but **the X1's reaction is not tested** for types the project did not have. A group address, name or logical name that is already used is refused. GPA opened
   a file with one such binary data point and showed it and the node bound to it correctly; commissioning it and the

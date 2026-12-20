@@ -13,6 +13,7 @@ Environment overrides: ``GIRA_GPA_DIR`` (folder with the first two files), ``GIR
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import zipfile
@@ -87,9 +88,38 @@ def _definitions_xml() -> ET.Element:
                    "MetaDataPackage_*.zip")
 
 
+def _table_file() -> Path | None:
+    env = os.environ.get("GIRA_DPT_TABLE")
+    for c in ([Path(env)] if env else []) + [Path.home() / ".gira-dpt-types.json"]:
+        if c.is_file():
+            return c
+    return None
+
+
 @lru_cache(maxsize=1)
 def _tables() -> tuple[dict, dict, dict, dict]:
-    """(mapping by DPT, main types by id, sub types by id, value/sub type URN by data point URN)."""
+    """(mapping by DPT, main types by id, sub types by id, value/sub type URN by data point URN). From an exported
+    table file (``python -m gira_logic.dptdefs --export FILE``, for hosts without GPA) or the GPA installation."""
+    f = _table_file()
+    if f is not None:
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            return d["mapping"], d["mains"], d["subs"], {k: tuple(v) for k, v in d["defs"].items()}
+        except (OSError, ValueError, KeyError) as e:
+            raise DptError(f"cannot read the type table {f}: {e}") from e
+    try:
+        return _read_installation()
+    except DptError:
+        return _bundled()
+
+
+def _bundled() -> tuple[dict, dict, dict, dict]:
+    """Slim table shipped with this project (facts only, no descriptive texts); see README for its sources."""
+    d = json.loads((Path(__file__).with_name("dpt_table.json")).read_text(encoding="utf-8"))
+    return d["mapping"], d["mains"], d["subs"], {k: tuple(v) for k, v in d["defs"].items()}
+
+
+def _read_installation() -> tuple[dict, dict, dict, dict]:
     gpa = _gpa_dir()
     mapping: dict[str, dict] = {}
     for m in ET.parse(gpa / "Knx2GdsTypeMapping.xml").getroot().iter("DataPointMapping"):
@@ -202,3 +232,22 @@ def all_types() -> list[str]:
         if f"{a}.x" in mapping and mapping[f"{a}.x"]["urn"] in defs:
             out.append(f"{int(a)}.{int(b):03d}")
     return sorted(set(out), key=lambda s: (int(s.split(".")[0]), s))
+
+
+def export_table(target: str, slim: bool = False) -> int:
+    """Write the tables read from the GPA installation to a JSON file for a host that has no GPA."""
+    mapping, mains, subs, defs = _read_installation()
+    if slim:  # facts only: no descriptive texts
+        mains = {k: {**v, "text": ""} for k, v in mains.items()}
+        subs = {k: {**v, "text": ""} for k, v in subs.items()}
+    Path(target).write_text(json.dumps({"mapping": mapping, "mains": mains, "subs": subs, "defs": defs},
+                                       ensure_ascii=False, indent=0), encoding="utf-8")
+    return len(mapping)
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) == 3 and sys.argv[1] in ("--export", "--export-slim"):
+        print(f"{export_table(sys.argv[2], sys.argv[1] == '--export-slim')} type mappings written to {sys.argv[2]}")
+    else:
+        print("usage: python -m gira_logic.dptdefs --export dpt_types.json   (run where GPA is installed)")

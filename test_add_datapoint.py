@@ -271,10 +271,58 @@ untyped = next((i for i in infos if free(i) and not dpt_of(i)), None)
 if untyped is not None:
     rejected([{"op": "add_datapoint", "name": "x", "ga": ga_to_text(text(untyped, "GAValue"))}],
              "address without sub type")
-other_type = next((i for i in infos if free(i) and dpt_of(i) and dpt_of(i) not in types), None)
-if other_type is not None:
-    rejected([{"op": "add_datapoint", "name": "x", "ga": ga_to_text(text(other_type, "GAValue"))}],
-             f"type {dpt_of(other_type)} without a data point to copy from")
+# a type the project has no data point of: built from GPA's own type definition, no template needed
+from gira_logic import dptdefs
+
+HAVE_GPA = True
+try:
+    dptdefs.xml_fields("5.010")
+except dptdefs.DptError as exc:
+    HAVE_GPA = False
+    print("SKIP the GPA installation is not readable here:", exc)
+for infoo in (i for i in infos if HAVE_GPA and free(i) and dpt_of(i) and dpt_of(i) not in types):
+    wanted_dpt = dpt_of(infoo)
+    try:
+        fields = dptdefs.xml_fields(wanted_dpt)
+    except dptdefs.DptError:
+        continue
+    ga2 = ga_to_text(text(infoo, "GAValue"))
+    ed2 = LogicEditor(data, str(source))
+    msg = ed2.apply([{"op": "add_datapoint", "name": "MCP Typ " + wanted_dpt, "ga": ga2}])[0]
+    p2 = next(n for n, c in ed2.changes.items() if c is not None)
+    e2 = ET.fromstring(ed2.changes[p2])
+    check(all(text(e2, k) == v for k, v in fields.items()) and "type definition" in msg,
+          f"type {wanted_dpt} without any data point of that type: type settings come from GPA's definition")
+    check([c.tag for c in e2] == template_tags, "  same elements in the same order as GPA's files")
+    check(b"<conf:Format />" not in ed2.changes[p2] and b"<conf:Unit />" not in ed2.changes[p2], "  empty texts as <x></x>")
+    base2 = upload.Archive(data).entries
+    ent2 = {**base2, **{n: c for n, c in ed2.changes.items() if c is not None}}
+    check(new_datapoint(base2, ent2, p2) is not None, "  the upload recognises it as a new data point")
+    el = ET.fromstring(ed2.changes[p2])
+    el.find(NS + "Max").text = "12345"
+    check(new_datapoint(base2, {**ent2, p2: ET.tostring(el)}, p2) is None, "  with a changed Max it does not")
+    break
+else:
+    print("SKIP no free group address of a type the project lacks")
+untyped_new = [{"op": "add_datapoint", "name": "Neu 5.010", "ga": "31/7/250", "dpt": "5.010"}]
+if HAVE_GPA and not any(ga_to_text(text(i, "GAValue")) == "31/7/250" for i in infos):
+    e3 = LogicEditor(data, str(source))
+    m3 = e3.apply(untyped_new)[0]
+    p3 = next(n for n, c in e3.changes.items() if c is not None)
+    x3 = ET.fromstring(e3.changes[p3])
+    check(text(x3, "DataTypeKnx") == "5.010" and text(x3, "DataTypeKnxString") == "5.010 DPT_Value_1_Ucount"
+          and text(x3, "ValueTypeUrn").endswith("valuetypes.Byte") and text(x3, "Min") == "0" and text(x3, "Max") == "255"
+          and text(x3, "SizeInBit") == "8", "5.010 on a new address: whole numbers 0..255, 8 bit")
+rejected([{"op": "add_datapoint", "name": "x", "ga": "31/7/251", "dpt": "99.999"}], "a type that does not exist")
+check(not HAVE_GPA or dptdefs.canonical("5.010") == "5.010" and "5.010" in dptdefs.all_types() and len(dptdefs.all_types()) > 250,
+      "type catalogue covers the KNX sub types")
+
+if HAVE_GPA:
+    from gira_logic import server as _srv
+    answer = _srv.t_dpt_info({"dpt": "5.010"})
+    check("DPT_Value_1_Ucount" in answer and "0..255" in answer and "Byte" in answer, "dpt_info shows 5.010")
+    check("DPT_Value_Temp" in _srv.t_dpt_info({"search": "temperature"}), "dpt_info search")
+    check("not a KNX" in _srv.t_dpt_info({"dpt": "x"}), "dpt_info rejects a malformed type")
 
 print("ALL PASS" if ok else "FAILED")
 sys.exit(0 if ok else 1)

@@ -62,9 +62,17 @@ file in GPA, review and commission it there. Commissioning an outdated file repl
   list (imported from ETS with GPA) needs a sub type there (`DPST-1-1`). A **new** address that is not in the list
   needs `dpt` (like `1.001`), as when typing it into GPA by hand: no KNX device reacts to it until it is linked in
   ETS, and a clash with an address only ETS knows cannot be detected. The list itself is not changed.
-  Read, write and event are on, as GPA sets them; the type settings are copied from a data point of the same type,
-  so the first data point of a
-  type has to be created in GPA. A group address, name or logical name that is already used is refused. GPA opened
+  Read, write and event are on, as GPA sets them. The type settings (value type, range, unit, size, name) are copied
+  from a data point of the same type if the project has one. Otherwise they are **derived the way GPA derives them**,
+  from three files of the local GPA installation (nothing of them is stored in this repository):
+  `Knx2GdsTypeMapping.xml` (range, unit, URN; a sub type without its own entry takes its main type's), `knx_master.xml`
+  (names, size) and the `definitions.xml` of a device package under `ProgramData\Gira\Gira Project Assistant\
+  MetaDataPackages` (value type per URN). That covers about 300 types, e.g. `5.010` is a byte, range 0..255,
+  8 bit. Checked against all 241 KNX data points of one project: every field matches (one `2.001` data point made by
+  GPA differs: GPA stored it as binary, its mapping says byte). A few types cannot be derived (date `11.x`, whose
+  range GPA does not list) and are refused with a message. `dpt_info` shows what GPA stores for a type. A type created
+  this way is checked at upload time against the same definition. GPA opened and listed such data points
+  (see the test script), but **the X1's reaction is not tested** for types the project did not have. A group address, name or logical name that is already used is refused. GPA opened
   a file with one such binary data point and showed it and the node bound to it correctly; commissioning it and the
   direct upload to an X1 are **not tested**. GPA limits the number of data points by device and licence; this
   operation does not check that limit.

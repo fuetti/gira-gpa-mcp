@@ -16,7 +16,7 @@ import traceback
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import deploy, docs, knx, live, livepage, upload, x1
+from . import deploy, docs, dptdefs, knx, live, livepage, upload, x1
 from .edit import LogicEditor, fingerprint
 from .config import export_login
 from .describe import describe_page, mermaid, short_type
@@ -123,6 +123,19 @@ TOOLS = [
                 "language": {"type": "string", "description": "de (default), en, ..."},
                 "third_party_only": {"type": "boolean"},
             },
+        },
+    },
+    {
+        "name": "dpt_info",
+        "description": (
+            "KNX data point types GPA can create and what it stores for them (value type, range, unit, size). With "
+            "'dpt' (like '5.010') shows that type; with 'search' lists matching types by name or text; without "
+            "arguments lists the main types. add_datapoint uses the same definitions when the project has no data "
+            "point of a type yet. Needs the GPA installation on the same machine."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"dpt": {"type": "string"}, "search": {"type": "string"}},
         },
     },
     {
@@ -278,7 +291,8 @@ TOOLS = [
             "add_datapoint. add_datapoint creates a KNX data point for a group address ('1/2/3') that the project's "
             "group address list already has with a sub type, or, with 'dpt' (like '1.001'), for a new address that is "
             "not in the list (only when the user wants a new address: ETS does not know it); it takes its type "
-            "settings from a data point of the same type. The ref of an add_datapoint is valid within the same call only. A node bound to a data point gets "
+            "settings from a data point of the same type, or, when the project has none, from GPA's own type definition "
+            "(any KNX type, see dpt_info). The ref of an add_datapoint is valid within the same call only. A node bound to a data point gets "
             "the data point's name unless 'name' is given."
         ),
         "inputSchema": {
@@ -465,6 +479,28 @@ def t_list_node_types(a: dict) -> str:
         i, o = ports[t]
         lines.append(f"{t} x{c} (pages={len(pages[t])}) in={i} out={o}")
     return _cap("\n".join(lines))
+
+
+def t_dpt_info(a: dict) -> str:
+    try:
+        if a.get("dpt"):
+            i = dptdefs.type_info(str(a["dpt"]))
+            f = dptdefs.xml_fields(str(a["dpt"]))
+            return "\n".join([f"{i.dpt_string}: {i.text}", f"size {i.size_in_bit} bit | range {f['Min']}..{f['Max']} | "
+                              f"unit '{i.unit}' | resolution '{i.resolution}' | max length {i.max_len}",
+                              f"GPA data point type {i.urn} (value type {i.value_type_urn.rsplit('.', 1)[-1]})",
+                              "stored fields: " + json.dumps(f)])
+        types = dptdefs.all_types()
+        q = str(a.get("search") or "").lower()
+        rows = []
+        for t in types:
+            if q or t.endswith(".x"):
+                i = dptdefs.type_info(t)
+                if not q or q in (i.dpt_string + " " + i.text).lower():
+                    rows.append(f"{i.dpt_string} | {i.text} | {i.size_in_bit} bit | {i.urn.rsplit('.', 1)[-1]}")
+        return _cap(f"{len(types)} types can be created ({len(rows)} shown):\n" + "\n".join(rows[:300]))
+    except dptdefs.DptError as e:
+        return f"{e}"
 
 
 def t_node_docs(a: dict) -> str:
@@ -696,6 +732,7 @@ HANDLERS = {
     "datapoint_usage": t_datapoint_usage,
     "list_node_types": t_list_node_types,
     "node_docs": t_node_docs,
+    "dpt_info": t_dpt_info,
     "page_graph_mermaid": t_page_graph_mermaid,
     "list_group_addresses": t_list_group_addresses,
     "trace_group_address": t_trace_group_address,

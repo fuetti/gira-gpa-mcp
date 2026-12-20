@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import dptdefs
 from . import values as port_values
 from .project import NS, Project, _CONN_RE, _NODE_RE, _PAGE_RE, ga_to_text
 
@@ -99,6 +100,14 @@ def _uses(dp: ET.Element, value: str) -> bool:
             or any((c.text or "").strip() == value for c in (box if box is not None else [])))
 
 
+def _matches_definition(el: ET.Element, dpt: str) -> bool:
+    """Does the data point carry exactly the type settings GPA's type definition gives for ``dpt``?"""
+    try:
+        return all(_get(el, tag) == text for tag, text in dptdefs.xml_fields(dpt).items())
+    except dptdefs.DptError:
+        return False
+
+
 def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -> str | None:
     """For the upload: a description if entry ``name`` is a NEW KNX data point as add_datapoint builds it, for a group
     address no other data point uses. An address the device's project (``base``) lists must match its type there;
@@ -136,7 +145,7 @@ def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -
                 return None
             if other in base and _get(o, "DataTypeKnx") == dpt:
                 same_type = same_type or all(_get(o, t) == _get(el, t) for t in type_fields)
-        if not same_type:
+        if not same_type and not _matches_definition(el, dpt):
             return None
     except (ET.ParseError, UnicodeError):
         return None
@@ -330,7 +339,7 @@ class LogicEditor:
         infos = [e for e in (self._xml(n) for n in sorted(self._names) if _GA_INFO_RE.search(n))
                  if _get(e, "GAValue") == str(value)]
         wanted = str(op.get("dpt") or "").strip()
-        if wanted and not re.fullmatch(r"[0-9]+\.[0-9]{3}", wanted):
+        if wanted and not re.fullmatch(r"[0-9]+\.[0-9]{3,4}", wanted):
             raise EditError(f"'dpt' must be a KNX data point type like '1.001', got {wanted!r}")
         if not infos and not wanted:
             raise EditError(f"group address {ga} is not in the project's group address list. Check it; if it is meant "
@@ -360,10 +369,19 @@ class LogicEditor:
                 raise EditError(f"the logical name '{logical}' is already taken by '{other}', choose another name")
         source, template = next(((n, e) for n, e in existing
                                  if n.startswith(channel + "/") and _get(e, "DataTypeKnx") == dpt), (None, None))
+        derived: dict[str, str] | None = None
         if template is None:
-            used = sorted({_get(e, "DataTypeKnx") for _, e in existing} - {""})
-            raise EditError(f"no data point of type {dpt} in the project to copy the type settings from "
-                            f"(present: {used}); create the first one in GPA")
+            # no data point of this type yet: take the type settings from GPA's own type definition and the file
+            # structure from any other KNX data point of the project
+            try:
+                derived = dptdefs.xml_fields(dpt)
+            except dptdefs.DptError as e:
+                used = sorted({_get(e2, "DataTypeKnx") for _, e2 in existing} - {""})
+                raise EditError(f"no data point of type {dpt} in the project to copy the type settings from "
+                                f"(present: {used}) and GPA's type definition cannot be used: {e}") from e
+            source, template = next(((n, e) for n, e in existing if n.startswith(channel + "/")), (None, None))
+            if template is None:
+                raise EditError("the project has no KNX data point to take the file structure from; create one in GPA")
 
         # parsed again with comments: GPA's data point files carry some, keep them
         raw = self.changes.get(source) or self._prj._zip.read(source)
@@ -387,6 +405,8 @@ class LogicEditor:
                 box.text = None
                 for child in list(box):
                     box.remove(child)
+        for tag, text in (derived or {}).items():
+            _set(el, tag, text)
         for child in el:
             if child.text == "":
                 child.text = None
@@ -394,6 +414,8 @@ class LogicEditor:
         path = f"{channel}/knxdatapoints/${uid}.xml"
         self._put(path, el)
         texts = {*_DP_TEXT_FIELDS, *(t.decode() for t in re.findall(rb"<conf:(Format)></conf:Format>", raw))}
+        if derived is not None and not derived["Format"]:
+            texts.add("Format")
         for tag in texts:
             self.changes[path] = self.changes[path].replace(f"<conf:{tag} />".encode(),
                                                             f"<conf:{tag}></conf:{tag}>".encode())
@@ -402,7 +424,9 @@ class LogicEditor:
         self._prj._names.add(path)
         if op.get("ref"):
             self._dp_refs[op["ref"]] = "/" + path[len(f"projects/${self._prj.project_id}/"):-4]
-        note = "" if infos else (" NOTE: new group address, not in the project's list; no KNX device reacts to it "
+        note = "" if derived is None else (f" NOTE: no data point of type {dpt} existed; its type settings come from "
+                                           "GPA's type definition (not copied from a data point)")
+        note += "" if infos else (" NOTE: new group address, not in the project's list; no KNX device reacts to it "
                                  "until it is linked in ETS, and whether ETS already uses it cannot be checked here")
         return f"created data point '{name}' ({dpt}, GA {ga}) id={uid}{note}"
 

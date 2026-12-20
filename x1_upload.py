@@ -1,10 +1,9 @@
 """Upload a project to the Gira X1 - interactive, to be run by you in a terminal. EXPERIMENTAL.
-(The MCP tools x1_upload / x1_upload_confirm do the same from anywhere, approved with a one-time code.)
+(The MCP tools x1_upload / x1_upload_confirm do the same from anywhere.)
 
     python x1_upload.py                 test 1: upload the X1's own current project unchanged
     python x1_upload.py edited.zip      upload an edited export (must be based on the current X1 project)
     python x1_upload.py --restore backup.zip   send a saved backup back to the X1
-    python x1_upload.py --setup-code    once: set up the one-time code that approves uploads through MCP
 
 The upload is refused if the file was not edited from what the X1 runs now, changes more than logic and new KNX data points (add_datapoint), or belongs to
 another project. --force overrides that after one more typed confirmation.
@@ -16,11 +15,10 @@ import getpass
 import http.client
 import ipaddress
 import sys
-import time
 import zipfile
 from pathlib import Path
 
-from gira_logic import deploy, totp, upload, x1
+from gira_logic import deploy, upload, x1
 from gira_logic.config import export_login
 
 ACKNOWLEDGE = "GPA-PROJEKT IST AKTUELL"
@@ -75,29 +73,10 @@ AKTUELLEN Projekt. Hast du das nicht, können Änderungen am X1 unwiederbringlic
     return 0 if ok else 1
 
 
-def setup_code(ask=input) -> int:
-    if totp.configured() and ask('Es gibt schon einen Code. "ersetzen" tippen, um ihn zu ersetzen: ').strip() != "ersetzen":
-        print("Unverändert.")
-        return 1
-    secret = totp.new_secret()
-    print("Lege in deiner Authenticator-App einen Eintrag an (zeitbasiert, Schlüssel manuell eingeben):\n"
-          f"   Name:      Gira X1 Upload\n   Schlüssel: {secret}\n   (oder als Link: {totp.uri(secret)})\n"
-          "Schlüssel niemandem zeigen und nicht in einen Chat kopieren.")
-    if totp.matching_step(secret, ask("Zur Kontrolle den 6-stelligen Code aus der App: ").replace(" ", ""),
-                          time.time()) is None:
-        print("Code passt nicht, nichts gespeichert.")
-        return 1
-    totp.save_secret(secret)
-    print(f"Gespeichert in {totp.KEY_FILE}. Ab jetzt gibt dieser Code Uploads frei.")
-    return 0
-
-
 def main() -> int:
     if not sys.stdin.isatty():
         print("Nur interaktiv in einem Terminal ausführbar.")
         return 2
-    if sys.argv[1:] == ["--setup-code"]:
-        return setup_code()
     host, user, password, _ = export_login()
     host = host or input("IP des X1: ").strip()
     try:

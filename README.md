@@ -10,7 +10,7 @@ What it does, and what it writes:
 | Part | Writes? |
 |---|---|
 | MCP server: analysis, editing, live reading | **Does not write to the X1** and never changes an existing file; edits go to a new file |
-| MCP tool `x1_upload` | **Writes to the X1**, only with a one-time code from your authenticator app |
+| MCP tools `x1_upload` / `x1_upload_confirm` | **Write to the X1**; the agent is told to send only with your explicit approval |
 | `x1_upload.py` (separate script, not an MCP tool) | **Writes to the X1**, only interactively in a terminal after two typed confirmations |
 
 Users, passwords and access rights in the project are not parsed.
@@ -163,18 +163,14 @@ It refuses to send
 * a file that changes anything besides logic, or a backup of another project,
 * fixed parameter values the port type cannot take.
 
-**Through MCP, from anywhere and with any client.** Set up once, in a terminal on the computer running the server:
+**Through MCP, from anywhere and with any client.** `x1_upload` backs up the device, runs the checks above and
+reports what would change; `x1_upload_confirm` sends that prepared upload. A prepared upload is sent at most once,
+expires after 10 minutes, and there is no override.
 
-```powershell
-python x1_upload.py --setup-code
-```
-
-It shows a key for your authenticator app (TOTP). Then: `x1_upload` backs up the device, runs the checks above and
-reports what would change; you read the 6-digit code from your phone and type it into the chat; `x1_upload_confirm`
-sends. A code works once, a prepared upload expires after 10 minutes, five wrong codes lock approval for 15 minutes,
-and there is no override. Limits: the code approves the prepared upload as the agent reports it to you, and an agent
-that can read files on that computer could read the key (and the X1 password) and get around this. Tested against a
-fake X1 only.
+**There is no technical approval step.** The tool description tells the agent to send only after you have explicitly
+approved, and marks the tool as destructive so that clients can ask you; whether they do depends on the client and
+its permission settings. An agent that ignores this, or is tricked by text it read, can write to your X1. Do not
+allow `x1_upload_confirm` to run without asking. Tested against a fake X1 only.
 
 In the terminal, `--force` overrides the second and third point after one more typed confirmation. These checks are covered by tests
 against a local mock only, not yet on a real device.

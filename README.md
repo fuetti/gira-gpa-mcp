@@ -59,7 +59,8 @@ Workflow: `load_project` with your **current** `.gpa` (saved from GPA), `edit_lo
 file in GPA, review and commission it there. Commissioning an outdated file replaces newer logic on the X1.
 
 * `add_datapoint{name, ga, ref?, dpt?}` creates a KNX data point. A group address in the project's group address
-  list (imported from ETS with GPA) needs a sub type there (`DPST-1-1`). A **new** address that is not in the list
+  list (imported from ETS with GPA) takes its type from the sub type there (`DPST-1-1`). If the list only has a main type (`DPT-9`) or no
+  type, give `dpt` (like `9.007`); it must fit the main type, and the result and the upload approval say so. A **new** address that is not in the list
   needs `dpt` (like `1.001`), as when typing it into GPA by hand: no KNX device reacts to it until it is linked in
   ETS, and a clash with an address only ETS knows cannot be detected. The list itself is not changed.
   Read, write and event are on, as GPA sets them. The type settings (value type, range, unit, size, name) are copied

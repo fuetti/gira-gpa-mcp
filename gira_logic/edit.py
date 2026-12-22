@@ -88,6 +88,16 @@ def _dpt_of(type_urn: str) -> str:
     return f"{int(m.group(1))}.{int(m.group(2)):03d}" if m else ""
 
 
+def _takes_dpt(type_urn: str, dpt: str) -> bool:
+    """For a listed address WITHOUT a sub type: may it get a data point of type ``dpt``? 'DPT-9' takes any 9.xxx, an
+    address with no type at all takes any. False for anything else, a list entry with a sub type included."""
+    first = (type_urn.split() or [""])[0]
+    if not first:
+        return True
+    m = re.fullmatch(r"DPT-([0-9]+)", first)
+    return bool(m) and int(m.group(1)) == int(dpt.split(".")[0])
+
+
 def _xml_safe(text: str) -> bool:
     """No control characters, surrogates or U+FFFE/U+FFFF: those do not survive in an XML file."""
     return not re.search("[^\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]", text)
@@ -126,8 +136,15 @@ def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -
             return None
         infos = [e for e in (ET.fromstring(d) for n, d in base.items() if _GA_INFO_RE.search(n))
                  if _get(e, "GAValue") == value]
-        if not dpt or len(infos) > 1 or (infos and _dpt_of(_get(infos[0], "TypeUrn")) != dpt):
+        if not dpt or len(infos) > 1:
             return None
+        listed_note = ""
+        if infos:
+            type_urn = _get(infos[0], "TypeUrn")
+            if _dpt_of(type_urn) != dpt:
+                if _dpt_of(type_urn) or not _takes_dpt(type_urn, dpt):
+                    return None
+                listed_note = f", the group address list gives no sub type ('{type_urn or 'nothing'}')"
         for tag in ("ListenerGroupAddresses", "InvalidateGroupAddress1", "InvalidateGroupAddress2",
                     "DisplayGroupAddress"):
             box = el.find(NS + tag)
@@ -152,7 +169,7 @@ def new_datapoint(base: dict[str, bytes], edited: dict[str, bytes], name: str) -
             derived_note = ", type settings derived from GPA's type definition, not copied from a data point"
     except (ET.ParseError, UnicodeError):
         return None
-    note = derived_note + ("" if infos else ", NEW group address that is not in the project's list")
+    note = listed_note + derived_note + ("" if infos else ", NEW group address that is not in the project's list")
     return f"'{label}' (GA {ga_to_text(value)}, {dpt}{note})"
 
 
@@ -371,6 +388,7 @@ class LogicEditor:
 
         infos = [e for e in (self._xml(n) for n in sorted(self._names) if _GA_INFO_RE.search(n))
                  if _get(e, "GAValue") == str(value)]
+        listed_without_sub = ""
         wanted = str(op.get("dpt") or "").strip()
         if wanted and not re.fullmatch(r"[0-9]+\.[0-9]{3,4}", wanted):
             raise EditError(f"'dpt' must be a KNX data point type like '1.001', got {wanted!r}")
@@ -385,8 +403,13 @@ class LogicEditor:
             type_urn = _get(infos[0], "TypeUrn")
             dpt = _dpt_of(type_urn)
             if not dpt:
-                raise EditError(f"group address {ga} has no data point sub type (found '{type_urn or 'nothing'}'); "
-                                "set it in ETS and import again")
+                if not wanted:
+                    raise EditError(f"group address {ga} has no data point sub type (found '{type_urn or 'nothing'}'); "
+                                    "give it as 'dpt' (like '9.007') if you know it")
+                if not _takes_dpt(type_urn, wanted):
+                    raise EditError(f"group address {ga} is listed as '{type_urn}', which does not fit {wanted}")
+                dpt = wanted
+                listed_without_sub = type_urn or "nothing"
             if wanted and wanted != dpt:
                 raise EditError(f"group address {ga} is listed as type {dpt}, not {wanted}")
         else:
@@ -461,6 +484,9 @@ class LogicEditor:
             self._dp_refs[op["ref"]] = "/" + path[len(f"projects/${self._prj.project_id}/"):-4]
         note = "" if derived is None else (f" NOTE: no data point of type {dpt} existed; its type settings come from "
                                            "GPA's type definition (not copied from a data point)")
+        if listed_without_sub:
+            note += (f" NOTE: the project's group address list gives no sub type (found '{listed_without_sub}'); "
+                     f"{dpt} is taken from 'dpt', the list itself is not changed")
         note += "" if infos else (" NOTE: new group address, not in the project's list; no KNX device reacts to it "
                                  "until it is linked in ETS, and whether ETS already uses it cannot be checked here")
         return f"created data point '{name}' ({dpt}, GA {ga}) id={uid}{note}"

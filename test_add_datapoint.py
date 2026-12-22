@@ -270,7 +270,46 @@ if second is not None:
 untyped = next((i for i in infos if free(i) and not dpt_of(i)), None)
 if untyped is not None:
     rejected([{"op": "add_datapoint", "name": "x", "ga": ga_to_text(text(untyped, "GAValue"))}],
-             "address without sub type")
+             "address without sub type and without 'dpt'")
+
+
+def main_only(info):
+    m = re.fullmatch(r"DPT-(\d+)", (text(info, "TypeUrn").split() or [""])[0])
+    return int(m[1]) if m else None
+
+
+# listed without a sub type: an explicit dpt of the same main type is taken (changed in a copy of the list if needed)
+from gira_logic.edit import _takes_dpt
+
+check(_takes_dpt("DPT-9", "9.007") and _takes_dpt("", "9.007") and not _takes_dpt("DPT-9", "1.001")
+      and not _takes_dpt("DPST-9-1", "9.007") and not _takes_dpt("x", "9.007"), "which dpt a listed address takes")
+gname = next(n for n in names if re.search(r"/knxgroupaddressinformations/", n)
+             and free(ET.fromstring(zipfile.ZipFile(source).read(n))))
+ginfo = ET.fromstring(zipfile.ZipFile(source).read(gname))
+with tempfile.TemporaryDirectory() as tmp:
+    changed = Path(tmp, "dpt9.zip")
+    with zipfile.ZipFile(source) as a, zipfile.ZipFile(changed, "w") as b:
+        for n in a.namelist():
+            raw = a.read(n)
+            if n == gname:
+                raw = re.sub(rb"<conf:TypeUrn>[^<]*</conf:TypeUrn>|<conf:TypeUrn />",
+                             b"<conf:TypeUrn>DPT-9</conf:TypeUrn>", raw)
+            b.writestr(n, raw)
+    cdata = changed.read_bytes()
+    g9 = ga_to_text(text(ginfo, "GAValue"))
+    rejected([{"op": "add_datapoint", "name": "MCP Sub", "ga": g9, "dpt": "1.001"}], "dpt of another main type",
+             LogicEditor(cdata, str(changed)))
+    e6 = LogicEditor(cdata, str(changed))
+    m6 = e6.apply([{"op": "add_datapoint", "name": "MCP Sub", "ga": g9, "dpt": "9.007"}])[0]
+    p6 = next(n for n, c in e6.changes.items() if c is not None)
+    base6 = upload.Archive(cdata).entries
+    new6 = new_datapoint(base6, {**base6, p6: e6.changes[p6]}, p6)
+    check("gives no sub type" in m6 and text(ET.fromstring(e6.changes[p6]), "DataTypeKnx") == "9.007",
+          "listed as DPT-9: 9.007 is accepted and named")
+    check(new6 is not None and "no sub type" in new6, "the upload accepts it and names it")
+    other6 = ET.fromstring(e6.changes[p6])
+    other6.find(NS + "DataTypeKnx").text = "1.001"
+    check(new_datapoint(base6, {**base6, p6: ET.tostring(other6)}, p6) is None, "a type of another main type is not")
 # a type the project has no data point of: built from GPA's own type definition, no template needed
 from gira_logic import dptdefs
 

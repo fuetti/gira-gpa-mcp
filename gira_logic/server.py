@@ -289,7 +289,7 @@ TOOLS = [
             "new nodes are cloned from such a node, so set every parameter you care about in 'values' "
             "(e.g. InputCount on gates). 'datapoint' is a unique name, a path from find_datapoints or the ref of an "
             "add_datapoint. add_datapoint creates a KNX data point for a group address ('1/2/3') that the project's "
-            "group address list already has with a sub type, or, with 'dpt' (like '1.001'), for a new address that is "
+            "group address list already has with a sub type (if the list only has a main type like 'DPT-9' or none, give a fitting 'dpt'), or, with 'dpt' (like '1.001'), for a new address that is "
             "not in the list (only when the user wants a new address: ETS does not know it); it takes its type "
             "settings from a data point of the same type, or, when the project has none, from GPA's own type definition "
             "(any KNX type, see dpt_info). The ref of an add_datapoint is valid within the same call only. A node bound to a data point gets "
